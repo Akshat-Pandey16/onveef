@@ -1,8 +1,8 @@
 # Command line
 
 Installing the package provides an `onveef` console script; `python -m onveef` is
-equivalent. Every device command shares the same connection flags, and `--json` makes any
-command emit machine-readable output.
+equivalent. Every device command shares the same connection flags. The global `--json` flag, given before the
+command, makes any command emit machine-readable output.
 
 ```bash
 onveef --help
@@ -36,13 +36,13 @@ onveef locate 192.168.1.64                       # find the ONVIF URL when WS-Di
 onveef info 192.168.1.64 -u admin -p secret      # manufacturer / model / firmware
 onveef services 192.168.1.64 -u admin -p secret  # the discovered XAddr map
 onveef capabilities 192.168.1.64 --service ptz -u admin -p secret
-onveef profiles 192.168.1.64 -u admin -p secret --json
+onveef --json profiles 192.168.1.64 -u admin -p secret
 
 onveef stream-uri 192.168.1.64 -u admin -p secret --with-credentials
 onveef snapshot 192.168.1.64 -u admin -p secret -o frame.jpg
 onveef snapshot 192.168.1.64 -u admin -p secret --uri-only
 
-onveef ptz 192.168.1.64 presets -u admin -p secret --json
+onveef --json ptz 192.168.1.64 presets -u admin -p secret
 onveef ptz 192.168.1.64 goto --preset 1 -u admin -p secret
 onveef ptz 192.168.1.64 move --pan 0.5 -u admin -p secret
 onveef ptz 192.168.1.64 stop -u admin -p secret

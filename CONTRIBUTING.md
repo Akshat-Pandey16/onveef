@@ -22,8 +22,8 @@ Optionally install the git hooks: `uv run pre-commit install`.
 
 - **The core is sans-IO.** `onveef.envelopes` builds request strings, `onveef.parsers`
   turns response strings into dicts, and neither ever touches the network. All I/O lives in
-  `onveef.client` / `onveef.aclient`. Keep it that way — it is what makes the codec
-  testable from recorded XML.
+  `onveef.transport`, `onveef.atransport` and `onveef.wsdiscovery`. Keep it that way: it is what
+  makes the codec testable from recorded XML.
 - **Two runtime dependencies.** `httpx` and `defusedxml`. A new runtime dependency needs a
   strong argument; test-only and docs-only dependencies are fine.
 - **Sync and async stay in lockstep.** Every operation added to `OnvifClient` must be added

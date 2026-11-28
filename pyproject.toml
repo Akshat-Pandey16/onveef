@@ -1,7 +1,7 @@
 [project]
 name = "onveef"
 dynamic = ["version"]
-description = "A fast, zeep-free ONVIF client library for Python — IP cameras, NVRs and VMS (Profile S/T/G/M/A/C), sync and async."
+description = "A zeep-free ONVIF client for Python: IP cameras, NVRs and VMS (Profile S/T/G/M/A/C), with sync and asyncio clients and a CLI."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -70,7 +70,7 @@ onveef = "onveef.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/Akshat-Pandey16/onveef"
-Documentation = "https://github.com/Akshat-Pandey16/onveef#readme"
+Documentation = "https://akshat-pandey16.github.io/onveef/"
 Repository = "https://github.com/Akshat-Pandey16/onveef"
 Issues = "https://github.com/Akshat-Pandey16/onveef/issues"
 Changelog = "https://github.com/Akshat-Pandey16/onveef/blob/main/CHANGELOG.md"
