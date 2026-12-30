@@ -31,6 +31,7 @@ def _astub(client: AsyncOnvifClient, xml: str) -> list[str]:
         envelope: str,
         content_type: str,
         read_timeout_s: float | None = None,
+        bare: str | None = None,
     ) -> tuple[int, str]:
         captured.append(envelope)
         return 200, xml

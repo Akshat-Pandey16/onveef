@@ -11,11 +11,18 @@ class OnvifError(Exception):
         retryable: ``True`` when the failure is transient and the same request may
             succeed if retried (timeouts, ``503``, connection resets). ``False`` for
             deterministic failures such as auth, faults, or a missing capability.
+        stage: How far the request got, so callers need not parse the message:
+            ``"connect"`` (no connection, and the device never answered this client: switched
+            off, wrong address or port), ``"busy"`` (no connection, but the device answered
+            before), ``"not_onvif"`` (something answered, but not an ONVIF service),
+            ``"held"`` (not sent, because the device refused this login moments ago) or
+            ``""`` for everything else.
     """
 
     status_code = 502
     code = "onvif_error"
     retryable = False
+    stage = ""
 
 
 class OnvifNotConfiguredError(OnvifError):
@@ -30,6 +37,17 @@ class OnvifAuthError(OnvifError):
 
     status_code = 401
     code = "onvif_unauthorized"
+
+
+class OnvifPermissionError(OnvifAuthError):
+    """The login is right, but the account may not do this.
+
+    Raised instead of :class:`OnvifAuthError` once a login has worked on the same client, so
+    "wrong password" and "not enough rights" can be told apart.
+    """
+
+    status_code = 403
+    code = "onvif_forbidden"
 
 
 class OnvifServiceUnavailableError(OnvifError):
@@ -62,7 +80,11 @@ class OnvifTransportError(OnvifError):
 
 
 class OnvifTimeoutError(OnvifTransportError):
-    """A connect/read/write/pool timeout. Always retryable."""
+    """A connect/read/write/pool timeout.
+
+    Retryable, except when the device has never answered: a host that is switched off is
+    not worth a second wait.
+    """
 
     status_code = 504
     code = "onvif_timeout"

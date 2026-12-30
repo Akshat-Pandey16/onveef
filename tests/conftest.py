@@ -87,6 +87,7 @@ def stub(client: OnvifClient, responder: Responder | str) -> list[str]:
         envelope: str,
         content_type: str,
         read_timeout_s: float | None = None,
+        bare: str | None = None,
     ) -> tuple[int, str]:
         captured.append(envelope)
         return reply(envelope)
@@ -108,6 +109,7 @@ def stub_async(client: AsyncOnvifClient, responder: Responder | str) -> list[str
         envelope: str,
         content_type: str,
         read_timeout_s: float | None = None,
+        bare: str | None = None,
     ) -> tuple[int, str]:
         captured.append(envelope)
         return reply(envelope)
@@ -126,6 +128,7 @@ def record_read_timeouts(client: OnvifClient, xml: str) -> list[float | None]:
         envelope: str,
         content_type: str,
         read_timeout_s: float | None = None,
+        bare: str | None = None,
     ) -> tuple[int, str]:
         seen.append(read_timeout_s)
         return 200, xml

@@ -200,6 +200,7 @@ async def test_async_pull_messages_uses_a_scoped_read_timeout() -> None:
         envelope: str,
         content_type: str,
         read_timeout_s: float | None = None,
+        bare: str | None = None,
     ) -> tuple[int, str]:
         seen.append(read_timeout_s)
         return 200, _EMPTY if "PullMessages" in envelope else "<GetHostnameResponse/>"

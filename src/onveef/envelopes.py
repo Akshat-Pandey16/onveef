@@ -6,7 +6,7 @@ import base64
 import hashlib
 import secrets
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from xml.sax.saxutils import escape, quoteattr
@@ -1222,20 +1222,133 @@ def imaging_stop(*, video_source_token: str) -> str:
     )
 
 
+_TREE_PREFIXES = {"TopicExpression": "wsnt", "MessageContent": "wsnt"}
+"""Elements of an event filter, which are WS-Notification's rather than the ONVIF schema's."""
+
+
+def _tree_xml(name: str, node: Any, prefix: str = "tt") -> str:
+    """Turn an element tree (as :func:`onveef.parsers.element_trees` returns it) back into XML.
+
+    A tree holds local names only, so everything below the element itself is written as an
+    ONVIF schema (``tt``) element, apart from the few in :data:`_TREE_PREFIXES`.
+    """
+    if isinstance(node, list):
+        return "".join(_tree_xml(name, item, prefix) for item in node)
+    if node is None:
+        return ""
+    tag = f"{_TREE_PREFIXES.get(name, prefix)}:{name}"
+    if not isinstance(node, dict):
+        return f"<{tag}>{_tree_text(node)}</{tag}>"
+    attributes = "".join(
+        f" {key[1:]}={quoteattr(_xs_text(value))}"
+        for key, value in node.items()
+        if key.startswith("@") and value is not None
+    )
+    inner = "".join(
+        _tree_text(value) if key == "#text" else _tree_xml(key, value)
+        for key, value in node.items()
+        if not key.startswith("@")
+    )
+    return f"<{tag}{attributes}>{inner}</{tag}>"
+
+
+def _xs_text(value: Any) -> str:
+    return _xs_bool(value) if isinstance(value, bool) else str(value)
+
+
+def _tree_text(value: Any) -> str:
+    return escape(_xs_text(value))
+
+
+def media_get_configurations(*, category: str, use_media2: bool) -> str:
+    """Build ``Get<Category>s`` for any media configuration, e.g. ``VideoEncoderConfiguration``."""
+    return f"<{'trt2' if use_media2 else 'trt'}:Get{category}s/>"
+
+
+def media_get_configuration_options(
+    *, category: str, use_media2: bool, configuration_token: str = "", profile_token: str = ""
+) -> str:
+    """Build ``Get<Category>Options``, scoped by a configuration and the profile it must fit."""
+    return _token_scoped_body(
+        "trt2" if use_media2 else "trt",
+        f"Get{category}Options",
+        configuration_token=configuration_token,
+        profile_token=profile_token,
+    )
+
+
+def media_set_configuration_tree(
+    *,
+    category: str,
+    configuration: Mapping[str, Any],
+    use_media2: bool,
+    force_persistence: bool = True,
+) -> str:
+    """Build ``Set<Category>`` from a configuration tree as a profile or ``Get<Category>s`` gave it.
+
+    ``force_persistence`` is a Media1 flag; Media2 always persists and has no such element.
+    """
+    if use_media2:
+        body = _tree_xml("Configuration", dict(configuration), "trt2")
+        return f"<trt2:Set{category}>{body}</trt2:Set{category}>"
+    return (
+        f"<trt:Set{category}>"
+        f"{_tree_xml('Configuration', dict(configuration), 'trt')}"
+        f"<trt:ForcePersistence>{_xs_bool(force_persistence)}</trt:ForcePersistence>"
+        f"</trt:Set{category}>"
+    )
+
+
+def ptz_set_configuration_tree(
+    *, configuration: Mapping[str, Any], force_persistence: bool = True
+) -> str:
+    """Build a PTZ ``SetConfiguration`` from a ``PTZConfiguration`` tree as a profile gave it."""
+    return (
+        "<tptz:SetConfiguration>"
+        f"{_tree_xml('PTZConfiguration', dict(configuration), 'tptz')}"
+        f"<tptz:ForcePersistence>{_xs_bool(force_persistence)}</tptz:ForcePersistence>"
+        "</tptz:SetConfiguration>"
+    )
+
+
+def imaging_set_settings_tree(
+    *, video_source_token: str, settings: Mapping[str, Any], force_persistence: bool = True
+) -> str:
+    """Build ``SetImagingSettings`` from a whole settings tree, extensions included."""
+    fields = {name: value for name, value in settings.items() if name[:1] not in ("@", "#")}
+    return (
+        "<timg:SetImagingSettings>"
+        f"<timg:VideoSourceToken>{escape(video_source_token)}</timg:VideoSourceToken>"
+        f"{_tree_xml('ImagingSettings', fields, 'timg')}"
+        f"<timg:ForcePersistence>{_xs_bool(force_persistence)}</timg:ForcePersistence>"
+        "</timg:SetImagingSettings>"
+    )
+
+
 def device_get_dns() -> str:
     """Build a ``GetDNS`` request for the device service."""
     return "<tds:GetDNS/>"
 
 
-def device_set_dns(*, from_dhcp: bool, ipv4_servers: list[str], search_domains: list[str]) -> str:
+def device_set_dns(
+    *,
+    from_dhcp: bool,
+    ipv4_servers: list[str],
+    search_domains: list[str],
+    ipv6_servers: Sequence[str] = (),
+) -> str:
     """Build a ``SetDNS`` request.
 
-    ``from_dhcp`` selects DHCP-provided DNS; otherwise ``ipv4_servers`` are emitted as
-    manual IPv4 DNS servers. ``search_domains`` sets the DNS search list.
+    ``from_dhcp`` selects DHCP-provided DNS; otherwise ``ipv4_servers`` and
+    ``ipv6_servers`` are emitted as manual DNS servers. ``search_domains`` sets the DNS
+    search list.
     """
     servers = "".join(
         f"<tt:DNSManual><tt:Type>IPv4</tt:Type><tt:IPv4Address>{escape(s)}</tt:IPv4Address></tt:DNSManual>"
         for s in ipv4_servers
+    ) + "".join(
+        f"<tt:DNSManual><tt:Type>IPv6</tt:Type><tt:IPv6Address>{escape(s)}</tt:IPv6Address></tt:DNSManual>"
+        for s in ipv6_servers
     )
     domains = "".join(f"<tt:SearchDomain>{escape(d)}</tt:SearchDomain>" for d in search_domains)
     return (
@@ -1252,15 +1365,20 @@ def device_get_ntp() -> str:
     return "<tds:GetNTP/>"
 
 
-def device_set_ntp(*, from_dhcp: bool, ipv4_servers: list[str]) -> str:
+def device_set_ntp(
+    *, from_dhcp: bool, ipv4_servers: list[str], dns_names: Sequence[str] = ()
+) -> str:
     """Build a ``SetNTP`` request.
 
     ``from_dhcp`` uses DHCP-provided NTP servers; otherwise ``ipv4_servers`` are
-    emitted as manual IPv4 NTP servers.
+    emitted as manual NTP servers by address and ``dns_names`` as ones by name.
     """
     servers = "".join(
         f"<tt:NTPManual><tt:Type>IPv4</tt:Type><tt:IPv4Address>{escape(s)}</tt:IPv4Address></tt:NTPManual>"
         for s in ipv4_servers
+    ) + "".join(
+        f"<tt:NTPManual><tt:Type>DNS</tt:Type><tt:DNSname>{escape(s)}</tt:DNSname></tt:NTPManual>"
+        for s in dns_names
     )
     return (
         "<tds:SetNTP>"
@@ -2359,6 +2477,11 @@ def media_set_osd(
     return f"<trt:SetOSD><trt:OSD token={quoteattr(osd_token)}>{body}</trt:OSD></trt:SetOSD>"
 
 
+def media_set_osd_tree(*, osd: Mapping[str, Any]) -> str:
+    """Build ``SetOSD`` from an OSD tree as ``GetOSDs`` gave it."""
+    return f"<trt:SetOSD>{_tree_xml('OSD', dict(osd), 'trt')}</trt:SetOSD>"
+
+
 def media_delete_osd(*, osd_token: str) -> str:
     """Build a ``DeleteOSD`` request removing ``osd_token``."""
     return f"<trt:DeleteOSD><trt:OSDToken>{escape(osd_token)}</trt:OSDToken></trt:DeleteOSD>"
@@ -2612,6 +2735,17 @@ def ptz_send_auxiliary_command(*, profile_token: str, auxiliary_data: str) -> st
     )
 
 
+def device_get_digital_input_configuration_options(*, token: str = "") -> str:
+    """Build a DeviceIO ``GetDigitalInputConfigurationOptions`` request, for one input or all."""
+    if not token:
+        return "<tmd:GetDigitalInputConfigurationOptions/>"
+    return (
+        "<tmd:GetDigitalInputConfigurationOptions>"
+        f"<tmd:Token>{escape(token)}</tmd:Token>"
+        "</tmd:GetDigitalInputConfigurationOptions>"
+    )
+
+
 def device_get_digital_inputs(*, use_deviceio: bool = False) -> str:
     """Build a ``GetDigitalInputs`` request on the DeviceIO (``tmd``) or Device (``tds``) service per ``use_deviceio``."""
     ns = "tmd" if use_deviceio else "tds"
@@ -2852,6 +2986,30 @@ def device_get_wsdl_url() -> str:
 def device_get_endpoint_reference() -> str:
     """Build a ``GetEndpointReference`` request for the device service."""
     return "<tds:GetEndpointReference/>"
+
+
+def device_get_discovery_mode() -> str:
+    """Build a ``GetDiscoveryMode`` request for the device service."""
+    return "<tds:GetDiscoveryMode/>"
+
+
+def device_set_discovery_mode(*, mode: str) -> str:
+    """Build a ``SetDiscoveryMode`` request (``Discoverable`` or ``NonDiscoverable``)."""
+    return (
+        "<tds:SetDiscoveryMode>"
+        f"<tds:DiscoveryMode>{escape(mode)}</tds:DiscoveryMode>"
+        "</tds:SetDiscoveryMode>"
+    )
+
+
+def device_set_zero_configuration(*, token: str, enabled: bool) -> str:
+    """Build a ``SetZeroConfiguration`` request for the network interface ``token``."""
+    return (
+        "<tds:SetZeroConfiguration>"
+        f"<tds:InterfaceToken>{escape(token)}</tds:InterfaceToken>"
+        f"<tds:Enabled>{_xs_bool(enabled)}</tds:Enabled>"
+        "</tds:SetZeroConfiguration>"
+    )
 
 
 def device_get_zero_configuration() -> str:

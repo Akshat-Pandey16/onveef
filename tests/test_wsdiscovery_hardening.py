@@ -6,7 +6,7 @@ import socket
 from collections.abc import Callable
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 
 from onveef import wsdiscovery
@@ -224,18 +224,18 @@ def test_candidate_urls_try_the_common_paths_on_every_port_first() -> None:
     )
 
 
-def _onvif_on(path: str, *, port: int) -> Callable[[httpx.Request], httpx.Response]:
-    def handler(request: httpx.Request) -> httpx.Response:
+def _onvif_on(path: str, *, port: int) -> Callable[[httpx2.Request], httpx2.Response]:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         assert b"UsernameToken" not in request.content
         if request.url.port == port and request.url.path == path:
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 text="<s:Envelope><s:Body><GetSystemDateAndTimeResponse><SystemDateAndTime/>"
                 "</GetSystemDateAndTimeResponse></s:Body></s:Envelope>",
             )
         if request.url.path == "/onvif/device_service":
-            return httpx.Response(404, text="<html>not here</html>")
-        raise httpx.ConnectError("refused", request=request)
+            return httpx2.Response(404, text="<html>not here</html>")
+        raise httpx2.ConnectError("refused", request=request)
 
     return handler
 
@@ -249,7 +249,7 @@ def test_find_device_service_tries_only_open_ports(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(wsdiscovery, "_port_open", port_open)
     url = wsdiscovery.find_device_service(
-        "10.0.0.5", transport=httpx.MockTransport(_onvif_on("/onvif/Device", port=8000))
+        "10.0.0.5", transport=httpx2.MockTransport(_onvif_on("/onvif/Device", port=8000))
     )
     assert url == "http://10.0.0.5:8000/onvif/Device"
     assert sorted(probed) == sorted({*wsdiscovery.ONVIF_HTTP_PORTS, *wsdiscovery.ONVIF_HTTPS_PORTS})
@@ -266,7 +266,7 @@ async def test_find_device_service_async(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(wsdiscovery, "_port_open_async", port_open)
     url = await wsdiscovery.find_device_service_async(
-        "10.0.0.5", transport=httpx.MockTransport(_onvif_on("/onvif/device_service", port=2020))
+        "10.0.0.5", transport=httpx2.MockTransport(_onvif_on("/onvif/device_service", port=2020))
     )
     assert url == "http://10.0.0.5:2020/onvif/device_service"
 

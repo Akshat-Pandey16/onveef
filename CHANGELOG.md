@@ -4,6 +4,65 @@ All notable changes to this project are documented here. The format loosely
 follows [Keep a Changelog](https://keepachangelog.com/); versioning is
 [SemVer](https://semver.org/) (0.x while the API stabilises).
 
+## [0.8.0]
+
+Cameras lock an account after a few refused logins. This release sends as few as it can. It
+can also read a whole setting as the device sent it, and write it back with one thing changed.
+
+### Changed
+- **The HTTP library is now [`httpx2`](https://github.com/pydantic/httpx2)**, the maintained
+  continuation of `httpx`. If you pass `transport=` or `http_client=`, or use
+  `httpx.MockTransport` in tests, create them with `httpx2`; nothing else in your code has to
+  change. Certificates are now checked against the operating system's trust store. On Python
+  3.11 and newer, digest challenges in unusual spelling (`Digest Realm="…", Nonce="…"`) work
+  too, which `httpx` rejects. Python 3.10 is still supported, with the last `httpx2` release
+  that runs on it.
+- **A login the device refused is not sent again for five minutes.** Calls in that time raise
+  `OnvifAuthError` with `stage == "held"` and send nothing. `auth_refusal_cooldown_s=` sets the
+  time, `0` turns it off. Before, every call with a wrong password was another failed login.
+- **HTTP Digest or Basic replaces the WS-Security header instead of joining it**, so a device
+  that checks both no longer counts a wrong password twice per request. A device that insists
+  on both needs `ws_security_with_http_auth=True`.
+- **`GetServices` and `GetCapabilities` are sent without a login first**, as
+  `GetSystemDateAndTime` already was. The specification exempts them, and some devices count a
+  wrong login they did not ask for.
+- **The device clock is read before the first login**, not only after a refused one, when the
+  client discovers the device's services. `clock_offset_s` now defaults to `None`, which means
+  "ask the device"; a number is used as it is. `on_clock_resync` is called for this reading
+  too.
+- **`connect()` raises when the device cannot be reached**, and so does the first call that
+  needs discovery. It used to end in "Device does not advertise a Media service", for good:
+  discovery now runs again on the next call.
+- A host that has never answered is not tried again after a failed connection. Reads are still
+  retried once the device has answered.
+- A web page is no longer taken for an empty ONVIF reply. It raises `OnvifTransportError` with
+  `stage == "not_onvif"`.
+- `system_reboot()` returns the device's message and `set_network_interface()` whether the
+  device needs a reboot; both returned `None`.
+
+### Added
+- **`OnvifPermissionError`**, a subclass of `OnvifAuthError`: the login is right, but the
+  account may not do this. It is raised once a login has worked on the same client, which
+  `login_proven` tells.
+- **Whole settings as nested dicts**, to read, edit and write back complete:
+  `get_profiles_tree`, `get_video_sources_tree`, `get_configurations_tree`,
+  `get_configuration_options_tree`, `set_configuration_tree`, `set_osd_tree`,
+  `imaging_get_settings_tree`, `imaging_set_settings_tree`,
+  `ptz_get_configuration_options_tree`, `ptz_set_configuration_tree`, `get_capabilities_tree`,
+  and `parsers.element_trees()` for any other reply.
+- **`stage` on every error**: `"connect"`, `"busy"`, `"not_onvif"`, `"held"` or `""`, so an
+  application can word a failure without parsing the message.
+- Device settings: `get_discovery_mode`, `set_discovery_mode`, `set_zero_configuration`,
+  `get_digital_input_configuration_options`, `set_dns(ipv6_servers=…)` and
+  `set_ntp(dns_names=…)`.
+
+### Fixed
+- **A refused login is recognised in free wording**, such as "Wsse authorized time check
+  failed" or "Invalid username or wrong password". These surfaced as `OnvifFaultError`, so the
+  clock was not corrected and the login was repeated on every call.
+- `password_text_fallback` no longer sends the password in clear text because an account
+  lacks the rights for one operation.
+
 ## [0.7.0]
 
 ### Fixed

@@ -42,6 +42,7 @@ def _stub(client: OnvifClient, responder: Callable[[str], tuple[int, str]]) -> l
         envelope: str,
         content_type: str,
         read_timeout_s: float | None = None,
+        bare: str | None = None,
     ) -> tuple[int, str]:
         captured.append(envelope)
         return responder(envelope)

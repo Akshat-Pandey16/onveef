@@ -903,6 +903,13 @@ class MediaOperations(SyncTransport):
             ),
         )
 
+    def set_osd_tree(self, *, osd: dict[str, Any]) -> None:
+        """Send ``SetOSD`` with an OSD tree as ``GetOSDs`` returned it, extensions included."""
+        self._require_media1("SetOSD")
+        self.call(
+            service="media", operation="SetOSD", body_inner=envelopes.media_set_osd_tree(osd=osd)
+        )
+
     def delete_osd(self, *, osd_token: str) -> None:
         """Send the ONVIF ``DeleteOSD`` request to the Media service."""
         self._require_media1("DeleteOSD")
@@ -1585,6 +1592,86 @@ class MediaOperations(SyncTransport):
                 modules=list(modules or []),
                 rules=list(rules or []),
                 use_count=use_count,
+                force_persistence=force_persistence,
+            ),
+        )
+
+    def get_profiles_tree(self) -> list[dict[str, Any]]:
+        """Return every media profile as a nested dict holding all the device reports about it.
+
+        Unlike :meth:`get_profiles` nothing is renamed or left out, and each configuration in
+        a profile can go back through :meth:`set_configuration_tree` with your edits.
+        """
+        service, use_media2 = self._media_service()
+        xml = self.call(
+            service=service,
+            operation="GetProfiles",
+            body_inner=envelopes.media_get_profiles(use_media2=use_media2),
+        )
+        return parsers.element_trees(xml, "Profiles") or parsers.element_trees(xml, "Profile")
+
+    def get_video_sources_tree(self) -> list[dict[str, Any]]:
+        """Return every physical video source as a nested dict (resolution, imaging, extensions)."""
+        service, use_media2 = self._media_service()
+        xml = self.call(
+            service=service,
+            operation="GetVideoSources",
+            body_inner=envelopes.media_get_video_sources(use_media2=use_media2),
+        )
+        return parsers.element_trees(xml, "VideoSources")
+
+    def get_configurations_tree(self, *, category: str) -> list[dict[str, Any]]:
+        """Return every configuration of one kind as a nested dict.
+
+        ``category`` is the ONVIF name of the kind: ``VideoSourceConfiguration``,
+        ``VideoEncoderConfiguration``, ``AudioSourceConfiguration``,
+        ``AudioEncoderConfiguration``, ``MetadataConfiguration`` and so on.
+        """
+        service, use_media2 = self._media_service()
+        xml = self.call(
+            service=service,
+            operation=f"Get{category}s",
+            body_inner=envelopes.media_get_configurations(category=category, use_media2=use_media2),
+        )
+        return parsers.element_trees(xml, "Configurations")
+
+    def get_configuration_options_tree(
+        self, *, category: str, configuration_token: str = "", profile_token: str = ""
+    ) -> Any:
+        """Return what the device allows for a configuration, exactly as it says it.
+
+        One tree, a list of them where the device answers one per encoding, or ``None`` when
+        it offers none. ``category`` is as in :meth:`get_configurations_tree`.
+        """
+        service, use_media2 = self._media_service()
+        xml = self.call(
+            service=service,
+            operation=f"Get{category}Options",
+            body_inner=envelopes.media_get_configuration_options(
+                category=category,
+                use_media2=use_media2,
+                configuration_token=configuration_token,
+                profile_token=profile_token,
+            ),
+        )
+        return parsers.parse_named_element(xml, f"Get{category}OptionsResponse").get("Options")
+
+    def set_configuration_tree(
+        self, *, category: str, configuration: dict[str, Any], force_persistence: bool = True
+    ) -> None:
+        """Write a configuration back as :meth:`get_configurations_tree` or a profile gave it.
+
+        ``Set*Configuration`` replaces the whole configuration, so edit the tree the device
+        sent rather than building one: whatever is missing from it is reset or refused.
+        """
+        service, use_media2 = self._media_service()
+        self.call(
+            service=service,
+            operation=f"Set{category}",
+            body_inner=envelopes.media_set_configuration_tree(
+                category=category,
+                configuration=configuration,
+                use_media2=use_media2,
                 force_persistence=force_persistence,
             ),
         )

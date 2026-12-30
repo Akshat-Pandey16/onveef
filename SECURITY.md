@@ -20,6 +20,7 @@ when you do.
 |---|---|---|
 | `verify_tls` | `True` | `False` disables certificate verification entirely, so an on-path attacker can read and modify the session. For a camera with a self-signed cert, prefer passing a CA-bundle path or an `ssl.SSLContext` and pinning the certificate. |
 | `password_text_fallback` | `False` | `True` retries a digest `401` with a **plaintext** `PasswordText` password. Over `http://` that puts the credential on the wire in the clear. Enable it per device, only for firmware that needs it, and prefer HTTPS when you do. |
+| `auth_refusal_cooldown_s` | `300` | A login the device refused is not repeated for this long, so a wrong password does not use up the few attempts a camera allows before it locks the account. `0` sends it again with every call. |
 | `follow_redirects` | off (not configurable) | A redirect could send credentials to a different host, so a `3xx` is reported as an error instead of followed. Point the endpoint at the final URL yourself. |
 | `max_response_bytes` | 8 MiB | Bounds a hostile or malfunctioning device's ability to exhaust memory. Responses are streamed and the cap is enforced mid-stream. |
 | XML parsing | `defusedxml` | Blocks XXE, billion-laughs and external-entity attacks. Do not swap in `xml.etree` or `lxml` without equivalent hardening. |

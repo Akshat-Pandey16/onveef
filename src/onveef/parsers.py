@@ -2188,16 +2188,40 @@ _AUTH_FAULT_MARKERS = (
     "failedauthentication",
     "invalidsecurity",
 )
+"""Mean a refused login wherever they appear in a fault."""
+
+_AUTH_REASON_MARKERS = (
+    "authorization",
+    "authentication",
+    "wsse",
+    "usernametoken",
+    "security token",
+    "time check",
+    "timestamp",
+    "nonce",
+    "invalid username",
+    "invalid password",
+    "wrong password",
+)
+"""Mean a refused login in the reason a device gives, which vendors word freely."""
+
+_ACCESS_CONTROL_OPERATION = re.compile(
+    "Credential|AccessProfile|AccessPoint|Area|Door|Schedule|SpecialDay"
+)
 
 
-def fault_is_auth(xml: str | bytes) -> bool:
+def fault_is_auth(xml: str | bytes, operation: str = "") -> bool:
     """Return ``True`` if a response carries a SOAP fault that rejects the credentials.
 
     Looks at the whole fault — code, subcodes and reason — because cameras disagree on
     where they say it: ``ter:NotAuthorized`` with "…the sender is not authorized",
     ``wsse:FailedAuthentication`` with "The security token could not be authenticated",
     or ``wsse:InvalidSecurity`` when the ``Created`` timestamp is outside the device's
-    clock window — which is exactly the case clock-skew recovery has to catch.
+    clock window — which is exactly the case clock-skew recovery has to catch. Some send
+    no code at all, only a reason such as "Wsse authorized time check failed".
+
+    ``operation`` is the request that was refused. Access-control devices manage
+    *credentials* (cards, codes), so there that word says nothing about the login.
     """
     root = parse_xml(xml)
     if root is None:
@@ -2206,7 +2230,12 @@ def fault_is_auth(xml: str | bytes) -> bool:
     if fault is None:
         return False
     normalized = " ".join(fault.itertext()).lower()
-    return any(marker in normalized for marker in _AUTH_FAULT_MARKERS)
+    if any(marker in normalized for marker in _AUTH_FAULT_MARKERS):
+        return True
+    reason = parse_fault(xml).lower()
+    if any(marker in reason for marker in _AUTH_REASON_MARKERS):
+        return True
+    return "credential" in reason and not _ACCESS_CONTROL_OPERATION.search(operation)
 
 
 def parse_recordings(xml: str) -> list[dict[str, Any]]:
@@ -2641,6 +2670,24 @@ def parse_serial_ports(xml: str) -> list[dict[str, str]]:
     if root is None:
         return []
     return [{"token": el.attrib.get("token", "")} for el in find_all_local(root, "SerialPort")]
+
+
+def element_trees(xml: str, name: str) -> list[dict[str, Any]]:
+    """Return every element with local tag ``name``, each converted to a nested dict.
+
+    Attributes appear as ``@name`` keys, repeated children become lists, and leaf text is
+    kept verbatim (as ``#text`` when the element also has attributes), so nothing a device
+    reports is lost, whether or not this library has a parser for it.
+
+    Args:
+        xml: The SOAP response body.
+        name: Local element name to locate and convert.
+    """
+    root = parse_xml(xml)
+    if root is None:
+        return []
+    trees = [_element_to_dict(el) for el in find_all_local(root, name)]
+    return [tree if isinstance(tree, dict) else {"#text": tree} for tree in trees]
 
 
 def parse_named_element(xml: str, name: str) -> dict[str, Any]:

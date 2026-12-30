@@ -34,6 +34,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Multimedia :: Video",
     "Topic :: System :: Networking",
     "Topic :: Home Automation",
@@ -42,7 +43,9 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "httpx>=0.28",
+    # 2.16.1 is the first to read every spelling of a Digest challenge; 2.15 dropped Python 3.10
+    "httpx2>=2.16.1; python_version >= '3.11'",
+    "httpx2>=2.14; python_version < '3.11'",
     "defusedxml>=0.7",
 ]
 
@@ -94,7 +97,7 @@ select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "RET", "PTH", "RUF"]
 ignore = ["E501"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["onveef", "conftest"]
+known-first-party = ["onveef", "conftest", "fakecamera"]
 
 [tool.mypy]
 python_version = "3.10"
@@ -118,7 +121,7 @@ exclude_also = [
 
 [tool.commitizen]
 name = "cz_conventional_commits"
-version = "0.7.0"
+version = "0.8.0"
 tag_format = "v$version"
 version_scheme = "pep440"
 version_files = ["src/onveef/__init__.py:__version__"]

@@ -31,6 +31,7 @@ from onveef.exceptions import (
     OnvifFaultError,
     OnvifNotConfiguredError,
     OnvifOperationNotSupportedError,
+    OnvifPermissionError,
     OnvifServiceUnavailableError,
     OnvifTimeoutError,
     OnvifTransportError,
@@ -38,7 +39,7 @@ from onveef.exceptions import (
 )
 from onveef.wsdiscovery import DiscoveredDevice
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 __all__ = (
     "DEFAULT_TIMEOUT_S",
@@ -56,6 +57,7 @@ __all__ = (
     "OnvifFaultError",
     "OnvifNotConfiguredError",
     "OnvifOperationNotSupportedError",
+    "OnvifPermissionError",
     "OnvifServiceUnavailableError",
     "OnvifTimeoutError",
     "OnvifTransportError",

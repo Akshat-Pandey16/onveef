@@ -58,6 +58,7 @@ def test_concurrent_call_during_a_long_poll_keeps_its_own_timeout() -> None:
         envelope: str,
         content_type: str,
         read_timeout_s: float | None = None,
+        bare: str | None = None,
     ) -> tuple[int, str]:
         if "PullMessages" in envelope:
             seen.append(("pull", read_timeout_s))
@@ -95,6 +96,7 @@ def test_retries_stay_enabled_for_calls_made_during_a_long_poll() -> None:
         envelope: str,
         content_type: str,
         read_timeout_s: float | None = None,
+        bare: str | None = None,
     ) -> tuple[int, str]:
         attempts.append(envelope)
         if len(attempts) == 1:
@@ -118,6 +120,7 @@ def test_pull_messages_does_not_retry() -> None:
         envelope: str,
         content_type: str,
         read_timeout_s: float | None = None,
+        bare: str | None = None,
     ) -> tuple[int, str]:
         attempts.append(envelope)
         return 503, ""
@@ -194,9 +197,9 @@ def test_async_discovery_runs_once_under_concurrent_tasks() -> None:
 
 
 def test_supplied_http_client_is_not_closed() -> None:
-    import httpx
+    import httpx2
 
-    shared = httpx.Client()
+    shared = httpx2.Client()
     client = make_client(http_client=shared)
     client.close()
     assert not shared.is_closed

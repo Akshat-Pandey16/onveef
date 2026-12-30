@@ -19,7 +19,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-import httpx
+import httpx2
 
 from onveef import envelopes
 from onveef.parsers import child_text, find_all_local, find_local, parse_xml
@@ -469,7 +469,7 @@ def find_device_service(
     paths: tuple[str, ...] | list[str] = ONVIF_DEVICE_PATHS,
     timeout_s: float = 2.0,
     verify_tls: bool | str | ssl.SSLContext = True,
-    transport: httpx.BaseTransport | None = None,
+    transport: httpx2.BaseTransport | None = None,
 ) -> str | None:
     """Find a device's ONVIF device-service URL when its port and path are unknown.
 
@@ -482,7 +482,7 @@ def find_device_service(
     Returns:
         The first URL that answered like an ONVIF endpoint (a SOAP fault counts), ready to
         pass as ``OnvifClient(url, ...)``; ``None`` if nothing did. ``transport`` is passed
-        to ``httpx`` (e.g. ``httpx.MockTransport`` in tests).
+        to ``httpx2`` (e.g. ``httpx2.MockTransport`` in tests).
     """
     ports = list(dict.fromkeys([*http_ports, *https_ports]))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(ports))) as pool:
@@ -496,14 +496,14 @@ def find_device_service(
         paths=paths,
     )
     body = _time_request()
-    with httpx.Client(
+    with httpx2.Client(
         timeout=timeout_s, verify=verify_tls, follow_redirects=False, transport=transport
     ) as client:
         for url in urls:
             for content_type in ("application/soap+xml; charset=utf-8", "text/xml; charset=utf-8"):
                 try:
                     reply = client.post(url, content=body, headers={"Content-Type": content_type})
-                except httpx.HTTPError as exc:
+                except httpx2.HTTPError as exc:
                     logger.debug("onveef: %s did not answer: %s", url, exc)
                     break
                 if _answers_onvif(reply.status_code, reply.text):
@@ -521,7 +521,7 @@ async def find_device_service_async(
     paths: tuple[str, ...] | list[str] = ONVIF_DEVICE_PATHS,
     timeout_s: float = 2.0,
     verify_tls: bool | str | ssl.SSLContext = True,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> str | None:
     """Async variant of :func:`find_device_service`."""
 
@@ -537,7 +537,7 @@ async def find_device_service_async(
         paths=paths,
     )
     body = _time_request()
-    async with httpx.AsyncClient(
+    async with httpx2.AsyncClient(
         timeout=timeout_s, verify=verify_tls, follow_redirects=False, transport=transport
     ) as client:
         for url in urls:
@@ -546,7 +546,7 @@ async def find_device_service_async(
                     reply = await client.post(
                         url, content=body, headers={"Content-Type": content_type}
                     )
-                except httpx.HTTPError as exc:
+                except httpx2.HTTPError as exc:
                     logger.debug("onveef: %s did not answer: %s", url, exc)
                     break
                 if _answers_onvif(reply.status_code, reply.text):

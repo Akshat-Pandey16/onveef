@@ -494,6 +494,31 @@ class PtzOperations(AsyncTransport):
             profile_token=profile_token, pan=pan, tilt=tilt, zoom=zoom, pan_tilt_space=space
         )
 
+    async def ptz_get_configuration_options_tree(
+        self, *, configuration_token: str
+    ) -> dict[str, Any]:
+        """Return ``PTZConfigurationOptions`` as a nested dict, spaces and timeout range included."""
+        xml = await self.call(
+            service="ptz",
+            operation="GetConfigurationOptions",
+            body_inner=envelopes.ptz_get_configuration_options(
+                configuration_token=configuration_token
+            ),
+        )
+        return parsers.parse_named_element(xml, "PTZConfigurationOptions")
+
+    async def ptz_set_configuration_tree(
+        self, *, configuration: dict[str, Any], force_persistence: bool = True
+    ) -> None:
+        """Write a ``PTZConfiguration`` tree back as a profile gave it, with your edits."""
+        await self.call(
+            service="ptz",
+            operation="SetConfiguration",
+            body_inner=envelopes.ptz_set_configuration_tree(
+                configuration=configuration, force_persistence=force_persistence
+            ),
+        )
+
     async def _ptz_profile_and_node(
         self, profile_token: str
     ) -> tuple[dict[str, Any], dict[str, Any]]:

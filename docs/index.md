@@ -1,7 +1,7 @@
 # onveef
 
 A fast, zeep-free ONVIF client for IP cameras — no runtime WSDL parsing, a sans-IO core,
-and two runtime dependencies (`httpx`, `defusedxml`).
+and two runtime dependencies (`httpx2`, `defusedxml`).
 
 ```bash
 pip install onveef
@@ -20,7 +20,11 @@ The [project README](https://github.com/Akshat-Pandey16/onveef#readme) is the na
 introduction: quickstart, async, authentication options, ONVIF coverage table and design
 notes. These pages are the generated API reference and the CLI manual.
 
-## Three things worth knowing
+## Four things worth knowing
+
+**Refused logins are rationed.** Cameras lock an account after a few. The client reads the
+device's clock before it signs anything, and does not repeat a login the device refused for
+five minutes.
 
 **Addresses the device reports are repaired.** Cameras advertise their own idea of their
 address, which is wrong behind NAT, a port forward or a Docker bridge. Every reported
