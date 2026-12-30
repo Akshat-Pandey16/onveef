@@ -29,20 +29,23 @@ can also read a whole setting as the device sent it, and write it back with one 
 - **The device clock is read before the first login**, not only after a refused one: one
   request more per client, and `on_clock_resync` is called for it too. `clock_offset_s` now
   defaults to `None`, which means "ask the device". Pass a saved offset to skip the question,
-  or `0.0` for a device that reports a wrong time but expects logins on the right one.
+  or `0.0` for a device that never answers it, or that reports a wrong time but expects logins
+  on the right one.
 - **Until a login has worked, a refusal for missing rights holds it back too**, because it
   looks exactly like a wrong password. Start with a call every account may make.
 - **`connect()` raises when the device cannot be reached**, and a call that needs a service the
-  device could not be asked for raises that reason. Both used to end in "Device does not
-  advertise a Media service", for good: discovery now runs again on the next call.
+  device could not be asked for raises that reason, for example `OnvifAuthError` where even the
+  service list wants a login. Both used to end in `OnvifCapabilityMissingError`, for good:
+  discovery now runs again on the next call.
 - **HTTP Basic is sent only to a device that asks for it.** Any other `401` used to be answered
-  with the password in readable form.
+  with the password in readable form. A device that wants Basic without saying so needs
+  `http_auth="basic"`.
 - A host that has never answered is not tried again after a failed connection. Reads are still
   retried once the device has answered.
 - A web page is no longer taken for an empty ONVIF reply. It raises `OnvifTransportError` with
   `stage == "not_onvif"`, and gets no login.
-- A pull-point subscription whose poll the device refused is left to expire. Unsubscribing
-  would send the refused login once more.
+- When a refused login ends a `pull_point()` block, the subscription is left to expire.
+  Unsubscribing would send that login once more.
 - `system_reboot()` returns the device's message and `set_network_interface()` whether the
   device needs a reboot; both returned `None`.
 

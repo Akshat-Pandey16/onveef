@@ -152,7 +152,7 @@ class AsyncTransport:
         self._discovery_attempts = 0
         self._discovery_error: OnvifError | None = None
         self._clock_offset_s = float(clock_offset_s or 0.0)
-        self._clock_asked = clock_offset_s is not None
+        self._clock_due = float("-inf" if clock_offset_s is None else "inf")
         self._on_clock_resync = on_clock_resync
         self._clock_checked_at = float("-inf")
         self._clock_attempts = 0
@@ -327,7 +327,9 @@ class AsyncTransport:
 
     def _missing(self, message: str) -> OnvifError:
         """Why a service has no address: it is not offered, or the device could not be asked."""
-        return self._discovery_error or OnvifCapabilityMissingError(message)
+        if self._discovery_error is None:
+            return OnvifCapabilityMissingError(message)
+        return self._discovery_error.with_traceback(None)
 
     async def _has(self, service: str) -> bool:
         """Whether the device advertises ``service``, running auto-discovery first if needed."""
@@ -566,6 +568,7 @@ class AsyncTransport:
         with_auth: bool,
         password_text: bool | None = None,
         read_timeout_s: float | None = None,
+        retry_timeouts: bool = True,
     ) -> str:
         if self._breaker_open():
             raise OnvifTransportError(
@@ -596,7 +599,8 @@ class AsyncTransport:
             except OnvifServiceUnavailableError as exc:
                 transient = exc
             except OnvifTransportError as exc:
-                if not exc.retryable:
+                timed_out = isinstance(exc, OnvifTimeoutError)
+                if not exc.retryable or (timed_out and not retry_timeouts):
                     raise
                 transient = exc
             if attempt + 1 < max_attempts:
@@ -702,6 +706,7 @@ class AsyncTransport:
         if proves_login:
             self._refused_at = None
             self._login_proven = True
+            self._clock_due = float("inf")
         return text
 
     def _follow_credentials(self) -> None:
@@ -757,32 +762,33 @@ class AsyncTransport:
         raise refusal
 
     async def _read_clock_first(self, url: str) -> None:
-        """Read the device clock, once, ahead of the first login, so its stamp is not refused.
+        """Read the device clock ahead of the first login, so its stamp is not refused.
 
         See :meth:`onveef.transport.SyncTransport._read_clock_first`.
         """
-        if self._clock_asked or not self.local_address():
+        if time.monotonic() < self._clock_due or not self.local_address():
             return
         offset = None
         seen = self._clock_attempts
         async with self._clock_lock:
-            if self._clock_asked:
-                return
-            if self._clock_attempts == seen:
-                self._clock_error = None
+            if self._clock_attempts == seen and time.monotonic() >= self._clock_due:
+                error: OnvifError | None = None
                 try:
                     offset = await self._measure_clock()
                 except OnvifError as exc:
-                    self._clock_error = exc
-                    if isinstance(exc, (OnvifTransportError, OnvifServiceUnavailableError)):
-                        self._clock_checked_at = float("-inf")
-                self._clock_asked = not _hopeless(
-                    self._clock_error, url, self._endpoint.device_xaddr
-                )
+                    error = exc
+                if isinstance(error, (OnvifTransportError, OnvifServiceUnavailableError)):
+                    self._clock_checked_at = float("-inf")
+                    nobody = _hopeless(error, url, self._endpoint.device_xaddr) and error.stage
+                    if not nobody:
+                        self._clock_due = time.monotonic() + _CLOCK_RESYNC_INTERVAL_S
+                else:
+                    self._clock_due = float("inf")
+                self._clock_error = error
                 self._clock_attempts += 1
-            error = self._clock_error
-        if error is not None and _hopeless(error, url, self._endpoint.device_xaddr):
-            raise error
+            failed = self._clock_error if self._clock_attempts != seen else None
+        if failed is not None and _hopeless(failed, url, self._endpoint.device_xaddr):
+            raise failed
         if offset is not None and self._on_clock_resync is not None:
             self._on_clock_resync(offset)
 
@@ -797,6 +803,7 @@ class AsyncTransport:
             operation="GetSystemDateAndTime",
             body_inner=envelopes.device_get_system_date_time(),
             with_auth=False,
+            retry_timeouts=False,
         )
         device_utc = _device_utc(parsers.parse_system_datetime(xml))
         if device_utc is None:

@@ -200,10 +200,9 @@ class PullPointSubscription:
     reports expiry differently. This wrapper renews at half the lifetime the device actually
     *granted* (devices often cap what was asked for), keeps each long poll within a third
     of it so a poll cannot outlive the subscription, re-creates the subscription when the
-    device has forgotten it, and unsubscribes when the ``with`` block ends. After a poll the
-    device refused the login for, it leaves the subscription to expire: unsubscribing would
-    send that login once more. Build one with :meth:`OnvifClient.pull_point` rather than
-    directly.
+    device has forgotten it, and unsubscribes when the ``with`` block ends. When a refused login
+    ends the block, it leaves the subscription to expire: unsubscribing would send that login
+    once more. Build one with :meth:`OnvifClient.pull_point` rather than directly.
     """
 
     def __init__(
@@ -294,9 +293,6 @@ class PullPointSubscription:
                 timeout=self._pull_timeout,
                 message_limit=self._message_limit,
             )
-        except OnvifAuthError:
-            self.subscription_url = ""
-            raise
         except (OnvifFaultError, OnvifOperationNotSupportedError) as exc:
             logger.debug("onveef: pull-point rejected the pull, re-creating: %s", exc)
             self.subscription_url = ""
@@ -325,4 +321,5 @@ class PullPointSubscription:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        self.unsubscribe()
+        if not isinstance(exc, OnvifAuthError):
+            self.unsubscribe()

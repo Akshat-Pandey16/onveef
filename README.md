@@ -281,7 +281,7 @@ cam = OnvifClient(host, 80, user, password, clock_offset_s=saved_offset,
 | `auth_refusal_cooldown_s` | `300` | Seconds a login the device refused is not sent again. `0` turns this off. |
 | `password_text` | `False` | Send the WS-Security password as `PasswordText` (plain text) instead of a digest. |
 | `password_text_fallback` | `False` | After a refused digest login, retry with `PasswordText`, and keep using it if it works. Over plain HTTP this sends the password in clear text, so enable it per device. |
-| `clock_offset_s` | `None` | Seconds the device clock is ahead of this host, for example a value saved from an earlier client. `None` reads the device clock before the first login; `0.0` signs on this host's clock, for a device that reports a wrong time but expects the right one. |
+| `clock_offset_s` | `None` | Seconds the device clock is ahead of this host, for example a value saved from an earlier client. `None` reads the device clock before the first login; `0.0` signs on this host's clock, for a device that never answers that, or reports a wrong time but expects the right one. |
 | `on_clock_resync` | `None` | Called with the offset each time the client measures the device clock. |
 | `ws_timestamp` | `False` | Add a `wsu:Timestamp` (`Created` and `Expires`) to the security header, for strict devices. |
 | `retries` | `2` | Retries with jittered backoff after transient failures, for read operations (`Get*`, `Find*`) only. |

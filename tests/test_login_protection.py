@@ -44,10 +44,7 @@ class _Blocking:
         member = getattr(self.client, name)
         if not inspect.iscoroutinefunction(member):
             return member
-        return self.wrap(member)
-
-    def wrap(self, method: Callable[..., Any]) -> Callable[..., Any]:
-        return lambda *args, **kwargs: self.run(method(*args, **kwargs))
+        return lambda *args, **kwargs: self.run(member(*args, **kwargs))
 
     def run(self, awaitable: Any) -> Any:
         return self._loop.run_until_complete(awaitable)
@@ -203,26 +200,39 @@ def test_a_subscription_ended_by_a_refusal_is_left_to_expire(connect: Connect) -
         reply = camera.handler(request)
         if FakeCamera.operation(request) == "CreatePullPointSubscription":
             return FakeCamera.soap(
-                "<R><SubscriptionReference><Address>http://cam/onvif/subscription</Address>"
+                f"<R><SubscriptionReference><Address>{_SUBSCRIPTION}</Address>"
                 "</SubscriptionReference></R>"
             )
         return reply
 
     client = connect(handler, services={"events": "http://cam/onvif/events"})
-    subscription = client.pull_point()
-    if isinstance(client, _Blocking):
-        pull, unsubscribe = client.wrap(subscription.pull), client.wrap(subscription.unsubscribe)
-        client.run(subscription.create())
-    else:
-        pull, unsubscribe = subscription.pull, subscription.unsubscribe
-    pull()
-    camera.password = "changed on the camera"
+    poll = _poll_async if isinstance(client, _Blocking) else _poll_sync
+    poll(client, lambda: setattr(camera, "password", "changed on the camera"))
+    polls = ["CreatePullPointSubscription"] + ["PullMessages"] * 3
+    assert camera.operations() == ["GetSystemDateAndTime", *polls]
+    assert camera.refused == 2
+
+
+def _poll_sync(client: Any, change: Callable[[], None]) -> None:
+    with pytest.raises(OnvifPermissionError), client.pull_point() as subscription:
+        subscription.pull()
+        change()
+        with pytest.raises(OnvifPermissionError):
+            subscription.pull()
+        subscription.pull()
+
+
+def _poll_async(client: Any, change: Callable[[], None]) -> None:
+    async def poll() -> None:
+        async with client.client.pull_point() as subscription:
+            await subscription.pull()
+            change()
+            with pytest.raises(OnvifPermissionError):
+                await subscription.pull()
+            await subscription.pull()
+
     with pytest.raises(OnvifPermissionError):
-        pull()
-    unsubscribe()
-    assert not subscription.active
-    assert "Unsubscribe" not in camera.operations()
-    assert camera.refused == 1
+        client.run(poll())
 
 
 # -- a wrong password is not the same as too few rights -----------------------------------
@@ -320,6 +330,59 @@ def test_the_clock_question_never_stands_in_the_way(connect: Connect) -> None:
     for device in ("http://elsewhere/onvif/device_service", "http://", ""):
         client = connect(handler, device=device)
         assert [client.get_profiles()[0]["token"] for _ in range(2)] == ["P0", "P0"]
+
+
+def _hanging(camera: FakeCamera, asked: list[str], *operations: str) -> Handler:
+    """The camera, except that it never answers ``operations`` (anything when none are given)."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        asked.append(FakeCamera.operation(request))
+        if not operations or asked[-1] in operations:
+            raise httpx2.ReadTimeout("no answer", request=request)
+        return camera.handler(request)
+
+    return handler
+
+
+def test_a_silent_device_costs_the_first_call_one_timeout(connect: Connect) -> None:
+    """Not one for the clock and then more for the call itself."""
+    asked: list[str] = []
+    client = connect(_hanging(FakeCamera(), asked), retries=2)
+    with pytest.raises(OnvifTimeoutError):
+        client.set_hostname("cam-1")
+    assert asked == ["GetSystemDateAndTime"]
+    with pytest.raises(OnvifTimeoutError):
+        client.set_hostname("cam-1")
+    assert asked == ["GetSystemDateAndTime", "SetHostname"]
+
+
+def test_a_device_that_only_keeps_its_time_to_itself_still_works(connect: Connect) -> None:
+    asked: list[str] = []
+    client = connect(_hanging(FakeCamera(), asked, "GetSystemDateAndTime"))
+    with pytest.raises(OnvifTimeoutError):
+        client.get_device_information()
+    client.get_device_information()
+    _inner(client)._clock_checked_at = float("-inf")
+    client.get_device_information()
+    assert asked == ["GetSystemDateAndTime", "GetDeviceInformation", "GetDeviceInformation"]
+
+
+def test_a_device_too_busy_for_its_time_is_asked_again_later(connect: Connect) -> None:
+    camera = FakeCamera(ahead_s=3600, open_to_all=["GetHostname"])
+    busy = [True]
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if busy[0] and FakeCamera.operation(request) == "GetSystemDateAndTime":
+            return httpx2.Response(503)
+        return camera.handler(request)
+
+    client = connect(handler, retries=0)
+    client.get_hostname()
+    busy[0] = False
+    _inner(client)._clock_due -= 61
+    client.get_device_information()
+    assert camera.operations() == ["GetHostname", "GetSystemDateAndTime", "GetDeviceInformation"]
+    assert camera.refused == 0
 
 
 def test_nothing_that_is_not_onvif_gets_a_login(connect: Connect) -> None:
@@ -691,6 +754,17 @@ def test_a_device_too_busy_to_list_its_services_is_asked_again(connect: Connect)
         client.get_profiles()
     busy[0] = False
     assert client.get_profiles()[0]["token"] == "P0"
+
+
+def test_the_reason_a_service_is_missing_can_be_raised_many_times(connect: Connect) -> None:
+    client = connect(lambda _request: httpx2.Response(503), retries=0, services={"media": ""})
+    client.connect()
+    depths = set()
+    for _ in range(20):
+        with pytest.raises(OnvifServiceUnavailableError) as failure:
+            client.get_profiles()
+        depths.add(len(failure.traceback))
+    assert len(depths) == 1
 
 
 def test_an_open_circuit_breaker_does_not_end_discovery(connect: Connect) -> None:

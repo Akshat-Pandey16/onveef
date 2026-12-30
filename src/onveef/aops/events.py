@@ -273,9 +273,6 @@ class AsyncPullPointSubscription:
                 timeout=self._pull_timeout,
                 message_limit=self._message_limit,
             )
-        except OnvifAuthError:
-            self.subscription_url = ""
-            raise
         except (OnvifFaultError, OnvifOperationNotSupportedError) as exc:
             logger.debug("onveef: pull-point rejected the pull, re-creating: %s", exc)
             self.subscription_url = ""
@@ -305,4 +302,5 @@ class AsyncPullPointSubscription:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        await self.unsubscribe()
+        if not isinstance(exc, OnvifAuthError):
+            await self.unsubscribe()

@@ -152,16 +152,14 @@ def _unreachable(exc: OnvifError) -> bool:
     return isinstance(exc, OnvifTimeoutError) or exc.stage == "connect"
 
 
-def _hopeless(error: OnvifError | None, url: str, device_url: str) -> bool:
-    """Whether a request to ``url`` cannot succeed once reading the device clock gave ``error``.
+def _hopeless(error: OnvifError, url: str, device_url: str) -> bool:
+    """Whether a request to ``url`` would fail too once reading the device clock gave ``error``.
 
     So when nothing answers at the address both share, or when the very URL turned out not to be
     an ONVIF service. Services may live elsewhere than the device service, so anything else is
     no verdict on them.
     """
-    if error is None:
-        return False
-    if error.stage == "connect":
+    if error.stage == "connect" or (isinstance(error, OnvifTimeoutError) and not error.stage):
         return urlsplit(url).netloc == urlsplit(device_url).netloc
     return error.stage == "not_onvif" and url == device_url
 
@@ -354,7 +352,7 @@ class SyncTransport:
         self._discovery_attempts = 0
         self._discovery_error: OnvifError | None = None
         self._clock_offset_s = float(clock_offset_s or 0.0)
-        self._clock_asked = clock_offset_s is not None
+        self._clock_due = float("-inf" if clock_offset_s is None else "inf")
         self._on_clock_resync = on_clock_resync
         self._clock_checked_at = float("-inf")
         self._clock_attempts = 0
@@ -542,7 +540,9 @@ class SyncTransport:
 
     def _missing(self, message: str) -> OnvifError:
         """Why a service has no address: it is not offered, or the device could not be asked."""
-        return self._discovery_error or OnvifCapabilityMissingError(message)
+        if self._discovery_error is None:
+            return OnvifCapabilityMissingError(message)
+        return self._discovery_error.with_traceback(None)
 
     def _has(self, service: str) -> bool:
         """Whether the device advertises ``service``, running auto-discovery first if needed."""
@@ -764,6 +764,7 @@ class SyncTransport:
         with_auth: bool,
         password_text: bool | None = None,
         read_timeout_s: float | None = None,
+        retry_timeouts: bool = True,
     ) -> str:
         if self._breaker_open():
             raise OnvifTransportError(
@@ -794,7 +795,8 @@ class SyncTransport:
             except OnvifServiceUnavailableError as exc:
                 transient = exc
             except OnvifTransportError as exc:
-                if not exc.retryable:
+                timed_out = isinstance(exc, OnvifTimeoutError)
+                if not exc.retryable or (timed_out and not retry_timeouts):
                     raise
                 transient = exc
             if attempt + 1 < max_attempts:
@@ -917,6 +919,7 @@ class SyncTransport:
         if proves_login:
             self._refused_at = None
             self._login_proven = True
+            self._clock_due = float("inf")
         return text
 
     def _follow_credentials(self) -> None:
@@ -941,10 +944,10 @@ class SyncTransport:
         """Send a refused request again where that can help, else raise what the refusal means.
 
         It can help when the clock moved, or when another call switched this client to
-        PasswordText since the request was signed. Only then,
-        when opted in with ``password_text_fallback`` and while no login has worked yet, the
-        password is tried as ``PasswordText`` — and kept that way for this client once it
-        works, so the device is not handed a failed digest login on every later call.
+        PasswordText since the request was signed. If it does not, the password is tried as
+        ``PasswordText`` when opted in with ``password_text_fallback`` and while no login has
+        worked yet — and kept that way for this client once it works, so the device is not
+        handed a failed digest login on every later call.
         """
         if self._resync_clock(used_offset) or self._password_text != used_text:
             try:
@@ -976,37 +979,38 @@ class SyncTransport:
         raise refusal
 
     def _read_clock_first(self, url: str) -> None:
-        """Read the device clock, once, ahead of the first login, so its stamp is not refused.
+        """Read the device clock ahead of the first login, so its stamp is not refused.
 
-        ``url`` is where the login is about to go. Skipped when the caller passed
-        ``clock_offset_s``. A device that will not or cannot tell its time is no reason to stop,
-        and a refused login may ask it again (:meth:`_resync_clock`). The call ends here only
-        when it could not succeed either (:func:`_hopeless`), and then without a login. Calls
-        that were waiting for the reading share its outcome, rather than queueing up for a
-        timeout each.
+        ``url`` is where the login is about to go. Not needed when the caller passed
+        ``clock_offset_s``, once the device has answered, or once a login has worked. Until
+        then a device that could not say is asked again before a later login, at most once per
+        :data:`_CLOCK_RESYNC_INTERVAL_S`. The call ends here only when it would fail as well
+        (:func:`_hopeless`), and then without a login. Calls that were waiting for the reading
+        share its outcome, rather than queueing up for a timeout each.
         """
-        if self._clock_asked or not self.local_address():
+        if time.monotonic() < self._clock_due or not self.local_address():
             return
         offset = None
         seen = self._clock_attempts
         with self._clock_lock:
-            if self._clock_asked:
-                return
-            if self._clock_attempts == seen:
-                self._clock_error = None
+            if self._clock_attempts == seen and time.monotonic() >= self._clock_due:
+                error: OnvifError | None = None
                 try:
                     offset = self._measure_clock()
                 except OnvifError as exc:
-                    self._clock_error = exc
-                    if isinstance(exc, (OnvifTransportError, OnvifServiceUnavailableError)):
-                        self._clock_checked_at = float("-inf")
-                self._clock_asked = not _hopeless(
-                    self._clock_error, url, self._endpoint.device_xaddr
-                )
+                    error = exc
+                if isinstance(error, (OnvifTransportError, OnvifServiceUnavailableError)):
+                    self._clock_checked_at = float("-inf")
+                    nobody = _hopeless(error, url, self._endpoint.device_xaddr) and error.stage
+                    if not nobody:
+                        self._clock_due = time.monotonic() + _CLOCK_RESYNC_INTERVAL_S
+                else:
+                    self._clock_due = float("inf")
+                self._clock_error = error
                 self._clock_attempts += 1
-            error = self._clock_error
-        if error is not None and _hopeless(error, url, self._endpoint.device_xaddr):
-            raise error
+            failed = self._clock_error if self._clock_attempts != seen else None
+        if failed is not None and _hopeless(failed, url, self._endpoint.device_xaddr):
+            raise failed
         if offset is not None and self._on_clock_resync is not None:
             self._on_clock_resync(offset)
 
@@ -1014,7 +1018,8 @@ class SyncTransport:
         """Read the device clock and sign on it from now on; ``None`` if the reply has no time.
 
         Asked without a login only: a device that wants one for this would check its stamp
-        against the very clock being asked for. Call it holding ``_clock_lock``.
+        against the very clock being asked for. A timeout is not waited out twice, because the
+        caller has a request of its own to send. Call it holding ``_clock_lock``.
         """
         self._clock_checked_at = time.monotonic()
         xml = self._call_raw(
@@ -1022,6 +1027,7 @@ class SyncTransport:
             operation="GetSystemDateAndTime",
             body_inner=envelopes.device_get_system_date_time(),
             with_auth=False,
+            retry_timeouts=False,
         )
         device_utc = _device_utc(parsers.parse_system_datetime(xml))
         if device_utc is None:
