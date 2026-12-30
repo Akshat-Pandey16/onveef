@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from importlib import metadata
 from types import TracebackType
 from typing import Any, TypeVar
+from urllib.parse import urlsplit
 
 import httpx2
 
@@ -62,6 +63,14 @@ _CONTENT_TYPES = (
     "text/xml; charset=utf-8",
 )
 _NOAUTH_OPERATIONS = frozenset({"GetSystemDateAndTime", "GetCapabilities", "GetServices"})
+"""Sent without a login first: the client itself needs them before it can log in."""
+_PRE_AUTH_OPERATIONS = _NOAUTH_OPERATIONS | {
+    "GetHostname",
+    "GetServiceCapabilities",
+    "GetWsdlUrl",
+    "GetEndpointReference",
+}
+"""Everything the specification has devices answer to anyone, a wrong password included."""
 _ISO8601_DURATION = re.compile(r"^-?P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$")
 AUTH_REFUSAL_COOLDOWN_S = 300.0
 """How long a login the device refused is held back: vendors lock accounts after a few."""
@@ -115,14 +124,16 @@ def _connect_error(
 def _speaks_onvif(status: int, text: str, operation: str, *, answered: bool) -> bool:
     """Whether a reply without a fault can come from an ONVIF service.
 
-    Any web server may answer ``200`` with a page, so a body has to be XML. No body at all is
-    accepted where firmware does that: after a write, and from a device that has already
-    answered this client in XML.
+    Any web server may answer ``200`` with a page, so a body has to be XML, or a MIME message
+    around it. No body at all is accepted where firmware does that: after a write, and from a
+    device that has already answered this client in XML.
     """
     body = text.lstrip("\ufeff \t\r\n")
     if not body:
         return status < 300 and (answered or not _is_idempotent(operation))
     head = body[:512].lower()
+    if head.startswith("--"):
+        return True
     return head.startswith("<") and "<html" not in head and "<!doctype html" not in head
 
 
@@ -141,6 +152,20 @@ def _unreachable(exc: OnvifError) -> bool:
     return isinstance(exc, OnvifTimeoutError) or exc.stage == "connect"
 
 
+def _hopeless(error: OnvifError | None, url: str, device_url: str) -> bool:
+    """Whether a request to ``url`` cannot succeed once reading the device clock gave ``error``.
+
+    So when nothing answers at the address both share, or when the very URL turned out not to be
+    an ONVIF service. Services may live elsewhere than the device service, so anything else is
+    no verdict on them.
+    """
+    if error is None:
+        return False
+    if error.stage == "connect":
+        return urlsplit(url).netloc == urlsplit(device_url).netloc
+    return error.stage == "not_onvif" and url == device_url
+
+
 def _held_login_error(operation: str, age_s: float) -> OnvifAuthError:
     return _staged(
         OnvifAuthError(
@@ -151,10 +176,10 @@ def _held_login_error(operation: str, age_s: float) -> OnvifAuthError:
     )
 
 
-def _fault_error(operation: str, xml: str) -> OnvifError:
+def _fault_error(operation: str, xml: str, *, login_proven: bool = False) -> OnvifError:
     """Classify a SOAP fault: rejected credentials, an unimplemented operation, or other."""
     fault = parsers.parse_fault(xml)
-    if parsers.fault_is_auth(xml, operation):
+    if parsers.fault_is_auth(xml, operation, login_proven=login_proven):
         return OnvifAuthError(f"ONVIF call '{operation}' denied: {fault}")
     if parsers.fault_is_unsupported(fault):
         return OnvifOperationNotSupportedError(
@@ -326,19 +351,23 @@ class SyncTransport:
         self._auto_discover = auto_discover
         self._rewrite_host = rewrite_host
         self._discovered = False
+        self._discovery_attempts = 0
+        self._discovery_error: OnvifError | None = None
         self._clock_offset_s = float(clock_offset_s or 0.0)
-        self._clock_known = clock_offset_s is not None
+        self._clock_asked = clock_offset_s is not None
         self._on_clock_resync = on_clock_resync
         self._clock_checked_at = float("-inf")
-        self._clock_syncing = False
+        self._clock_attempts = 0
+        self._clock_error: OnvifError | None = None
         self._sticky_http_auth: httpx2.Auth | None = None
         self._ws_security_with_http_auth = ws_security_with_http_auth
         self._auth_refusal_cooldown_s = auth_refusal_cooldown_s
+        self._login = (credentials.username, credentials.password)
         self._refused_at: float | None = None
         self._login_proven = False
         self._answered = False
         self._discover_lock = threading.RLock()
-        self._clock_lock = threading.RLock()
+        self._clock_lock = threading.Lock()
         self._owns_client = http_client is None
         self._client = http_client or httpx2.Client(
             timeout=self._timeout,
@@ -421,8 +450,9 @@ class SyncTransport:
         """Eagerly discover the device's services and return ``self`` for chaining.
 
         Optional — services are discovered lazily on first use anyway — but handy when you
-        want it to happen up front. Raises when the device cannot be reached. The login is
-        not checked here: services are listed without one, so a wrong password shows on the
+        want it to happen up front. Raises when the device cannot be reached. If it could not
+        list its services for another reason, the first call that needs one says why. The login
+        is not checked here: services are listed without one, so a wrong password shows on the
         first call that needs it.
         """
         self._discover_once()
@@ -479,22 +509,40 @@ class SyncTransport:
         return parsers.parse_system_datetime(xml)
 
     def _discover_once(self) -> None:
+        """Find the device's services, once.
+
+        Only an answer settles it: after a failure the next call asks again. Calls that were
+        waiting for the attempt that failed share its outcome, rather than queueing up for a
+        timeout each.
+        """
         if self._discovered:
             return
+        seen = self._discovery_attempts
         with self._discover_lock:
-            if self._discovered:
-                return
-            self._read_clock_first()
-            try:
-                services = self.discover_services()
-            except OnvifError as exc:
-                if _unreachable(exc):
-                    raise
-                services = {}
-            self._discovered = True
-            if services:
-                merged = {**services, **{k: v for k, v in self._endpoint.services.items() if v}}
-                self._endpoint = OnvifEndpoint(self._endpoint.device_xaddr, services=merged)
+            if not self._discovered and self._discovery_attempts == seen:
+                error: OnvifError | None = None
+                services: dict[str, str] = {}
+                try:
+                    services = self.discover_services()
+                except (OnvifFaultError, OnvifOperationNotSupportedError):
+                    pass
+                except OnvifError as exc:
+                    error = exc
+                if services:
+                    known = {k: v for k, v in self._endpoint.services.items() if v}
+                    self._endpoint = OnvifEndpoint(
+                        self._endpoint.device_xaddr, services={**services, **known}
+                    )
+                self._discovery_error = error
+                self._discovered = error is None
+                self._discovery_attempts += 1
+            failed = self._discovery_error
+        if failed is not None and _unreachable(failed):
+            raise failed
+
+    def _missing(self, message: str) -> OnvifError:
+        """Why a service has no address: it is not offered, or the device could not be asked."""
+        return self._discovery_error or OnvifCapabilityMissingError(message)
 
     def _has(self, service: str) -> bool:
         """Whether the device advertises ``service``, running auto-discovery first if needed."""
@@ -516,9 +564,7 @@ class SyncTransport:
             url = self._endpoint.url(service)
             if url:
                 return url
-        raise OnvifCapabilityMissingError(
-            f"Device does not advertise the '{service}' ONVIF service."
-        )
+        raise self._missing(f"Device does not advertise the '{service}' ONVIF service.")
 
     def _record_failure(self) -> None:
         if self._breaker is not None and self._breaker_key is not None:
@@ -540,7 +586,8 @@ class SyncTransport:
             return None
         want = self._http_auth
         if want == "auto":
-            want = "digest" if "digest" in challenge.lower() else "basic"
+            offered = challenge.lower()
+            want = next((kind for kind in ("digest", "basic") if kind in offered), "none")
         if want == "digest":
             return httpx2.DigestAuth(self._credentials.username, self._credentials.password)
         if want == "basic":
@@ -694,7 +741,7 @@ class SyncTransport:
                 )
             if parsers.has_soap_fault(text):
                 self._answered = True
-                raise _fault_error(operation, text)
+                raise _fault_error(operation, text, login_proven=self._login_proven)
             if not _speaks_onvif(status, text, operation, answered=self._answered):
                 self._record_failure()
                 raise _not_onvif_error(operation, status)
@@ -805,6 +852,7 @@ class SyncTransport:
             if require_auth is None
             else require_auth
         )
+        looks_at_logins = operation not in _PRE_AUTH_OPERATIONS
         if not wants_auth:
             try:
                 return self._call_raw(
@@ -817,6 +865,7 @@ class SyncTransport:
             except OnvifAuthError:
                 if not self._credentials.configured:
                     raise
+                looks_at_logins = True
         return self._with_auth_recovery(
             lambda password_text: self._call_raw(
                 xaddr=xaddr,
@@ -828,10 +877,16 @@ class SyncTransport:
             ),
             operation=operation,
             url=xaddr,
+            proves_login=looks_at_logins,
         )
 
     def _with_auth_recovery(
-        self, send: Callable[[bool | None], str], *, operation: str, url: str
+        self,
+        send: Callable[[bool | None], str],
+        *,
+        operation: str,
+        url: str,
+        proves_login: bool = True,
     ) -> str:
         """Run an authenticated ``send``, spending as few refused logins as possible.
 
@@ -840,13 +895,18 @@ class SyncTransport:
         so a login that was refused and could not be recovered is not sent again for
         ``auth_refusal_cooldown_s``. A refusal after a login that worked is about the
         account's rights and holds nothing back.
+
+        ``proves_login`` is ``False`` for an operation devices answer to anyone: that it
+        worked says nothing about the password.
         """
         if not self._credentials.configured:
             return send(None)
+        self._follow_credentials()
         if self._refused_at is not None:
             age = time.monotonic() - self._refused_at
             if age < self._auth_refusal_cooldown_s:
                 raise _held_login_error(operation, age)
+        self._read_clock_first(url)
         used_offset, used_text = self._clock_offset_s, self._password_text
         try:
             text = send(None)
@@ -854,9 +914,19 @@ class SyncTransport:
             text = self._retry_refused_login(
                 send, refusal, used_offset, used_text, operation=operation, url=url
             )
-        self._refused_at = None
-        self._login_proven = True
+        if proves_login:
+            self._refused_at = None
+            self._login_proven = True
         return text
+
+    def _follow_credentials(self) -> None:
+        """Forget what is known about a login once the caller has changed it in place."""
+        login = (self._credentials.username, self._credentials.password)
+        if login != self._login:
+            self._login = login
+            self._sticky_http_auth = None
+            self._refused_at = None
+            self._login_proven = False
 
     def _retry_refused_login(
         self,
@@ -870,8 +940,8 @@ class SyncTransport:
     ) -> str:
         """Send a refused request again where that can help, else raise what the refusal means.
 
-        It can help when the clock moved, or when another call (possibly the clock read
-        itself) switched this client to PasswordText since the request was signed. Only then,
+        It can help when the clock moved, or when another call switched this client to
+        PasswordText since the request was signed. Only then,
         when opted in with ``password_text_fallback`` and while no login has worked yet, the
         password is tried as ``PasswordText`` — and kept that way for this client once it
         works, so the device is not handed a failed digest login on every later call.
@@ -905,35 +975,55 @@ class SyncTransport:
         self._refused_at = time.monotonic()
         raise refusal
 
-    def _read_clock_first(self) -> None:
-        """Read the device clock ahead of the first login, so its stamp is not refused.
+    def _read_clock_first(self, url: str) -> None:
+        """Read the device clock, once, ahead of the first login, so its stamp is not refused.
 
-        Skipped without credentials and when the caller passed ``clock_offset_s``. A device
-        that will not tell its time is no reason to stop; one that cannot be reached is.
+        ``url`` is where the login is about to go. Skipped when the caller passed
+        ``clock_offset_s``. A device that will not or cannot tell its time is no reason to stop,
+        and a refused login may ask it again (:meth:`_resync_clock`). The call ends here only
+        when it could not succeed either (:func:`_hopeless`), and then without a login. Calls
+        that were waiting for the reading share its outcome, rather than queueing up for a
+        timeout each.
         """
-        if self._clock_known or not self._credentials.configured:
+        if self._clock_asked or not self.local_address():
             return
+        offset = None
+        seen = self._clock_attempts
         with self._clock_lock:
-            try:
-                offset = self._measure_clock()
-            except OnvifError as exc:
-                if _unreachable(exc) or exc.stage == "not_onvif":
-                    raise
+            if self._clock_asked:
                 return
+            if self._clock_attempts == seen:
+                self._clock_error = None
+                try:
+                    offset = self._measure_clock()
+                except OnvifError as exc:
+                    self._clock_error = exc
+                    if isinstance(exc, (OnvifTransportError, OnvifServiceUnavailableError)):
+                        self._clock_checked_at = float("-inf")
+                self._clock_asked = not _hopeless(
+                    self._clock_error, url, self._endpoint.device_xaddr
+                )
+                self._clock_attempts += 1
+            error = self._clock_error
+        if error is not None and _hopeless(error, url, self._endpoint.device_xaddr):
+            raise error
         if offset is not None and self._on_clock_resync is not None:
             self._on_clock_resync(offset)
 
     def _measure_clock(self) -> float | None:
         """Read the device clock and sign on it from now on; ``None`` if the reply has no time.
 
-        Call it holding ``_clock_lock``.
+        Asked without a login only: a device that wants one for this would check its stamp
+        against the very clock being asked for. Call it holding ``_clock_lock``.
         """
-        self._clock_syncing = True
         self._clock_checked_at = time.monotonic()
-        try:
-            device_utc = _device_utc(self.get_system_date_time())
-        finally:
-            self._clock_syncing = False
+        xml = self._call_raw(
+            xaddr=self._endpoint.url("device"),
+            operation="GetSystemDateAndTime",
+            body_inner=envelopes.device_get_system_date_time(),
+            with_auth=False,
+        )
+        device_utc = _device_utc(parsers.parse_system_datetime(xml))
         if device_utc is None:
             return None
         offset = (device_utc - datetime.now(UTC)).total_seconds()
@@ -955,8 +1045,7 @@ class SyncTransport:
         with self._clock_lock:
             if abs(self._clock_offset_s - used_offset) >= _CLOCK_RESYNC_MIN_S:
                 return True
-            age = time.monotonic() - self._clock_checked_at
-            if self._clock_syncing or age < _CLOCK_RESYNC_INTERVAL_S:
+            if time.monotonic() - self._clock_checked_at < _CLOCK_RESYNC_INTERVAL_S:
                 return False
             try:
                 offset = self._measure_clock()
@@ -976,6 +1065,7 @@ class SyncTransport:
         hold a refusal of it may have caused.
         """
         self._credentials = OnvifCredentials(self._credentials.username, password)
+        self._login = (self._credentials.username, password)
         self._sticky_http_auth = None
         self._refused_at = None
 
@@ -987,9 +1077,9 @@ class SyncTransport:
     def _media_service(self) -> tuple[str, bool]:
         if self._has("media"):
             return "media", False
-        if self._has("media2"):
+        if self._endpoint.has("media2"):
             return "media2", True
-        raise OnvifCapabilityMissingError("Device does not advertise a Media service.")
+        raise self._missing("Device does not advertise a Media service.")
 
     def _relay_service(self) -> tuple[str, bool]:
         if self._has("deviceio"):
@@ -1052,7 +1142,7 @@ class SyncTransport:
 
     def _require_media1(self, operation: str) -> None:
         if not self._has("media"):
-            raise OnvifCapabilityMissingError(f"{operation} requires the legacy Media service.")
+            raise self._missing(f"{operation} requires the legacy Media service.")
 
 
 def _snapshot_get(
@@ -1062,6 +1152,7 @@ def _snapshot_get(
     timeout_s: float,
     verify_tls: bool | str | ssl.SSLContext,
 ) -> tuple[int, bytes, str]:
+    """GET a snapshot: status, picture and its content type, or the challenge of a refusal."""
     try:
         with (
             httpx2.Client(
@@ -1072,7 +1163,7 @@ def _snapshot_get(
             ) as response,
         ):
             if response.status_code >= 400:
-                return response.status_code, b"", ""
+                return response.status_code, b"", response.headers.get("WWW-Authenticate", "")
             body = bytearray()
             for chunk in response.iter_bytes():
                 body += chunk
@@ -1096,7 +1187,10 @@ def fetch_snapshot_bytes(
     timeout_s: float = 8.0,
     verify_tls: bool | str | ssl.SSLContext = True,
 ) -> tuple[bytes, str]:
-    """Fetch a JPEG snapshot from a snapshot URI using HTTP Digest (then Basic) auth.
+    """Fetch a JPEG snapshot from a snapshot URI using HTTP Digest auth.
+
+    Basic is used for a device that asks for it, or that refuses without saying what it wants;
+    never after a refused Digest, which would be the same wrong password again, readable.
 
     Args:
         snapshot_uri: The URI returned by ``GetSnapshotUri``.
@@ -1117,7 +1211,8 @@ def fetch_snapshot_bytes(
     status, body, content_type = _snapshot_get(
         snapshot_uri=snapshot_uri, auth=auth, timeout_s=timeout_s, verify_tls=verify_tls
     )
-    if status == 401 and credentials.configured:
+    challenge = content_type.lower() if status == 401 else ""
+    if status == 401 and credentials.configured and ("basic" in challenge or not challenge):
         status, body, content_type = _snapshot_get(
             snapshot_uri=snapshot_uri,
             auth=httpx2.BasicAuth(credentials.username, credentials.password),

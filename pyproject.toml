@@ -46,7 +46,7 @@ dependencies = [
     # 2.16.1 is the first to read every spelling of a Digest challenge; 2.15 dropped Python 3.10
     "httpx2>=2.16.1; python_version >= '3.11'",
     "httpx2>=2.14; python_version < '3.11'",
-    "defusedxml>=0.7",
+    "defusedxml>=0.7.1",
 ]
 
 [project.optional-dependencies]

@@ -66,6 +66,7 @@ class FakeCamera:
         password: The password its account really has.
         denied: Operations the account has no rights for.
         open_reads: Answer the operations ONVIF exempts from a login without one.
+        open_to_all: Operations it answers to anyone, even with a wrong login.
         refusal: The fault body it refuses a WS-Security login with.
     """
 
@@ -78,6 +79,7 @@ class FakeCamera:
         password: str = PASSWORD,
         denied: Collection[str] = (),
         open_reads: bool = True,
+        open_to_all: Collection[str] = (),
         refusal: str = NOT_AUTHORIZED,
     ) -> None:
         self.ahead_s = ahead_s
@@ -86,6 +88,7 @@ class FakeCamera:
         self.password = password
         self.denied = denied
         self.open_reads = open_reads
+        self.open_to_all = open_to_all
         self.refusal = refusal
         self.nonce = uuid.uuid4().hex
         self.requests: list[httpx2.Request] = []
@@ -119,6 +122,8 @@ class FakeCamera:
         operation = self.operation(request)
         if not login and self.open_reads and operation in _NEEDS_NO_LOGIN:
             return self.soap(_REPLIES.get(operation) or self._clock(now))
+        if operation in self.open_to_all:
+            return self.soap(f"<{operation}Response/>")
         wants_http = self.digest_only or self.needs_both
         if wants_http and not self._digest_ok(request):
             self.refused += bool(login)

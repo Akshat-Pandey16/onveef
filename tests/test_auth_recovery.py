@@ -85,7 +85,7 @@ def test_clock_resync_reads_the_camera_time_without_credentials() -> None:
     """The clock read must not carry the very WS-Security stamp the device is refusing."""
     camera = FakeCamera(ahead_s=60)
     resyncs: list[float] = []
-    with _client(camera, on_clock_resync=resyncs.append) as client:
+    with _client(camera, clock_offset_s=0.0, on_clock_resync=resyncs.append) as client:
         assert client.get_device_information()["Manufacturer"] == "CP PLUS"
         assert client.clock_offset_s == pytest.approx(60, abs=2)
     assert camera.operations() == [
@@ -100,7 +100,7 @@ def test_clock_resync_reads_the_camera_time_without_credentials() -> None:
 async def test_async_clock_resync_reads_the_camera_time_without_credentials() -> None:
     camera = FakeCamera(ahead_s=-3600)
     resyncs: list[float] = []
-    async with _async_client(camera, on_clock_resync=resyncs.append) as client:
+    async with _async_client(camera, clock_offset_s=0.0, on_clock_resync=resyncs.append) as client:
         assert (await client.get_device_information())["Manufacturer"] == "CP PLUS"
         assert client.clock_offset_s == pytest.approx(-3600, abs=2)
     assert camera.operations() == [
@@ -130,7 +130,7 @@ def test_rejected_credentials_cost_one_clock_read_and_no_second_login() -> None:
     camera = FakeCamera(password="different")
     with _client(camera) as client, pytest.raises(OnvifAuthError):
         client.get_device_information()
-    assert camera.operations() == ["GetDeviceInformation", "GetSystemDateAndTime"]
+    assert camera.operations() == ["GetSystemDateAndTime", "GetDeviceInformation"]
 
 
 def test_the_clock_is_read_at_most_once_a_minute_on_repeated_refusals() -> None:

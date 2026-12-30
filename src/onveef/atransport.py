@@ -27,6 +27,7 @@ from onveef.exceptions import (
     OnvifError,
     OnvifFaultError,
     OnvifNotConfiguredError,
+    OnvifOperationNotSupportedError,
     OnvifPermissionError,
     OnvifServiceUnavailableError,
     OnvifTimeoutError,
@@ -39,6 +40,7 @@ from onveef.transport import (
     _DEFAULT_DEVICE_PATH,
     _LONG_POLL_GRACE_S,
     _NOAUTH_OPERATIONS,
+    _PRE_AUTH_OPERATIONS,
     AUTH_REFUSAL_COOLDOWN_S,
     DEFAULT_MAX_RESPONSE_BYTES,
     DEFAULT_TIMEOUT_S,
@@ -50,6 +52,7 @@ from onveef.transport import (
     _device_utc,
     _fault_error,
     _held_login_error,
+    _hopeless,
     _is_idempotent,
     _not_onvif_error,
     _speaks_onvif,
@@ -146,14 +149,18 @@ class AsyncTransport:
         self._auto_discover = auto_discover
         self._rewrite_host = rewrite_host
         self._discovered = False
+        self._discovery_attempts = 0
+        self._discovery_error: OnvifError | None = None
         self._clock_offset_s = float(clock_offset_s or 0.0)
-        self._clock_known = clock_offset_s is not None
+        self._clock_asked = clock_offset_s is not None
         self._on_clock_resync = on_clock_resync
         self._clock_checked_at = float("-inf")
-        self._clock_sync_task: asyncio.Task[Any] | None = None
+        self._clock_attempts = 0
+        self._clock_error: OnvifError | None = None
         self._sticky_http_auth: httpx2.Auth | None = None
         self._ws_security_with_http_auth = ws_security_with_http_auth
         self._auth_refusal_cooldown_s = auth_refusal_cooldown_s
+        self._login = (credentials.username, credentials.password)
         self._refused_at: float | None = None
         self._login_proven = False
         self._answered = False
@@ -289,22 +296,38 @@ class AsyncTransport:
         return parsers.parse_system_datetime(xml)
 
     async def _discover_once(self) -> None:
+        """Find the device's services, once.
+
+        See :meth:`onveef.transport.SyncTransport._discover_once`.
+        """
         if self._discovered:
             return
+        seen = self._discovery_attempts
         async with self._discover_lock:
-            if self._discovered:
-                return
-            await self._read_clock_first()
-            try:
-                services = await self.discover_services()
-            except OnvifError as exc:
-                if _unreachable(exc):
-                    raise
-                services = {}
-            self._discovered = True
-            if services:
-                merged = {**services, **{k: v for k, v in self._endpoint.services.items() if v}}
-                self._endpoint = OnvifEndpoint(self._endpoint.device_xaddr, services=merged)
+            if not self._discovered and self._discovery_attempts == seen:
+                error: OnvifError | None = None
+                services: dict[str, str] = {}
+                try:
+                    services = await self.discover_services()
+                except (OnvifFaultError, OnvifOperationNotSupportedError):
+                    pass
+                except OnvifError as exc:
+                    error = exc
+                if services:
+                    known = {k: v for k, v in self._endpoint.services.items() if v}
+                    self._endpoint = OnvifEndpoint(
+                        self._endpoint.device_xaddr, services={**services, **known}
+                    )
+                self._discovery_error = error
+                self._discovered = error is None
+                self._discovery_attempts += 1
+            failed = self._discovery_error
+        if failed is not None and _unreachable(failed):
+            raise failed
+
+    def _missing(self, message: str) -> OnvifError:
+        """Why a service has no address: it is not offered, or the device could not be asked."""
+        return self._discovery_error or OnvifCapabilityMissingError(message)
 
     async def _has(self, service: str) -> bool:
         """Whether the device advertises ``service``, running auto-discovery first if needed."""
@@ -331,17 +354,15 @@ class AsyncTransport:
         url = self._endpoint.url(service)
         if url:
             return url
-        raise OnvifCapabilityMissingError(
-            f"Device does not advertise the '{service}' ONVIF service."
-        )
+        raise self._missing(f"Device does not advertise the '{service}' ONVIF service.")
 
     async def _media_service(self) -> tuple[str, bool]:
         """Return the preferred media service key and whether it is Media2."""
         if await self._has("media"):
             return "media", False
-        if await self._has("media2"):
+        if self._endpoint.has("media2"):
             return "media2", True
-        raise OnvifCapabilityMissingError("Device does not advertise a Media service.")
+        raise self._missing("Device does not advertise a Media service.")
 
     async def _relay_service(self) -> tuple[str, bool]:
         """Return the relay-capable service key and whether it is the DeviceIO service."""
@@ -351,7 +372,7 @@ class AsyncTransport:
 
     async def _require_media1(self, operation: str) -> None:
         if not await self._has("media"):
-            raise OnvifCapabilityMissingError(f"{operation} requires the legacy Media service.")
+            raise self._missing(f"{operation} requires the legacy Media service.")
 
     def _record_failure(self) -> None:
         if self._breaker is not None and self._breaker_key is not None:
@@ -373,7 +394,8 @@ class AsyncTransport:
             return None
         want = self._http_auth
         if want == "auto":
-            want = "digest" if "digest" in challenge.lower() else "basic"
+            offered = challenge.lower()
+            want = next((kind for kind in ("digest", "basic") if kind in offered), "none")
         if want == "digest":
             return httpx2.DigestAuth(self._credentials.username, self._credentials.password)
         if want == "basic":
@@ -521,7 +543,7 @@ class AsyncTransport:
                 )
             if parsers.has_soap_fault(text):
                 self._answered = True
-                raise _fault_error(operation, text)
+                raise _fault_error(operation, text, login_proven=self._login_proven)
             if not _speaks_onvif(status, text, operation, answered=self._answered):
                 self._record_failure()
                 raise _not_onvif_error(operation, status)
@@ -622,6 +644,7 @@ class AsyncTransport:
             if require_auth is None
             else require_auth
         )
+        looks_at_logins = operation not in _PRE_AUTH_OPERATIONS
         if not wants_auth:
             try:
                 return await self._call_raw(
@@ -634,6 +657,7 @@ class AsyncTransport:
             except OnvifAuthError:
                 if not self._credentials.configured:
                     raise
+                looks_at_logins = True
         return await self._with_auth_recovery(
             lambda password_text: self._call_raw(
                 xaddr=xaddr,
@@ -645,6 +669,7 @@ class AsyncTransport:
             ),
             operation=operation,
             url=xaddr,
+            proves_login=looks_at_logins,
         )
 
     async def _with_auth_recovery(
@@ -653,6 +678,7 @@ class AsyncTransport:
         *,
         operation: str,
         url: str,
+        proves_login: bool = True,
     ) -> str:
         """Run an authenticated ``send``, spending as few refused logins as possible.
 
@@ -660,10 +686,12 @@ class AsyncTransport:
         """
         if not self._credentials.configured:
             return await send(None)
+        self._follow_credentials()
         if self._refused_at is not None:
             age = time.monotonic() - self._refused_at
             if age < self._auth_refusal_cooldown_s:
                 raise _held_login_error(operation, age)
+        await self._read_clock_first(url)
         used_offset, used_text = self._clock_offset_s, self._password_text
         try:
             text = await send(None)
@@ -671,9 +699,19 @@ class AsyncTransport:
             text = await self._retry_refused_login(
                 send, refusal, used_offset, used_text, operation=operation, url=url
             )
-        self._refused_at = None
-        self._login_proven = True
+        if proves_login:
+            self._refused_at = None
+            self._login_proven = True
         return text
+
+    def _follow_credentials(self) -> None:
+        """Forget what is known about a login once the caller has changed it in place."""
+        login = (self._credentials.username, self._credentials.password)
+        if login != self._login:
+            self._login = login
+            self._sticky_http_auth = None
+            self._refused_at = None
+            self._login_proven = False
 
     async def _retry_refused_login(
         self,
@@ -718,34 +756,49 @@ class AsyncTransport:
         self._refused_at = time.monotonic()
         raise refusal
 
-    async def _read_clock_first(self) -> None:
-        """Read the device clock ahead of the first login, so its stamp is not refused.
+    async def _read_clock_first(self, url: str) -> None:
+        """Read the device clock, once, ahead of the first login, so its stamp is not refused.
 
         See :meth:`onveef.transport.SyncTransport._read_clock_first`.
         """
-        if self._clock_known or not self._credentials.configured:
+        if self._clock_asked or not self.local_address():
             return
+        offset = None
+        seen = self._clock_attempts
         async with self._clock_lock:
-            try:
-                offset = await self._measure_clock()
-            except OnvifError as exc:
-                if _unreachable(exc) or exc.stage == "not_onvif":
-                    raise
+            if self._clock_asked:
                 return
+            if self._clock_attempts == seen:
+                self._clock_error = None
+                try:
+                    offset = await self._measure_clock()
+                except OnvifError as exc:
+                    self._clock_error = exc
+                    if isinstance(exc, (OnvifTransportError, OnvifServiceUnavailableError)):
+                        self._clock_checked_at = float("-inf")
+                self._clock_asked = not _hopeless(
+                    self._clock_error, url, self._endpoint.device_xaddr
+                )
+                self._clock_attempts += 1
+            error = self._clock_error
+        if error is not None and _hopeless(error, url, self._endpoint.device_xaddr):
+            raise error
         if offset is not None and self._on_clock_resync is not None:
             self._on_clock_resync(offset)
 
     async def _measure_clock(self) -> float | None:
         """Read the device clock and sign on it from now on; ``None`` if the reply has no time.
 
-        Call it holding ``_clock_lock``.
+        See :meth:`onveef.transport.SyncTransport._measure_clock`.
         """
-        self._clock_sync_task = asyncio.current_task()
         self._clock_checked_at = time.monotonic()
-        try:
-            device_utc = _device_utc(await self.get_system_date_time())
-        finally:
-            self._clock_sync_task = None
+        xml = await self._call_raw(
+            xaddr=self._endpoint.url("device"),
+            operation="GetSystemDateAndTime",
+            body_inner=envelopes.device_get_system_date_time(),
+            with_auth=False,
+        )
+        device_utc = _device_utc(parsers.parse_system_datetime(xml))
         if device_utc is None:
             return None
         offset = (device_utc - datetime.now(UTC)).total_seconds()
@@ -756,12 +809,8 @@ class AsyncTransport:
     async def _resync_clock(self, used_offset: float) -> bool:
         """Re-measure the device clock after a refused login; ``True`` when a retry is worth it.
 
-        See :meth:`onveef.transport.SyncTransport._resync_clock`. ``asyncio.Lock`` is not
-        reentrant, so a refusal of the clock read itself — which re-enters this from the
-        task holding the lock — is recognised by task and answered ``False``.
+        See :meth:`onveef.transport.SyncTransport._resync_clock`.
         """
-        if self._clock_sync_task is not None and self._clock_sync_task is asyncio.current_task():
-            return False
         async with self._clock_lock:
             if abs(self._clock_offset_s - used_offset) >= _CLOCK_RESYNC_MIN_S:
                 return True
@@ -780,6 +829,7 @@ class AsyncTransport:
     def _use_password(self, password: str) -> None:
         """Authenticate with ``password`` from now on (after changing it on the device)."""
         self._credentials = OnvifCredentials(self._credentials.username, password)
+        self._login = (self._credentials.username, password)
         self._sticky_http_auth = None
         self._refused_at = None
 

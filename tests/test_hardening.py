@@ -91,7 +91,7 @@ def test_lazy_auto_discovery_from_host_form() -> None:
     profiles = client.get_profiles()
     client.close()
     assert profiles[0]["token"] == "P0"
-    assert ["GetSystemDateAndTime" in sent[0], "GetServices" in sent[1]] == [True, True]
+    assert ["GetServices" in sent[0], "GetSystemDateAndTime" in sent[1]] == [True, True]
     assert ["UsernameToken" in e for e in sent] == [False, False, True]
 
 

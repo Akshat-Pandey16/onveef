@@ -15,13 +15,15 @@ import httpx2
 import pytest
 
 from fakecamera import DEVICE, ENVELOPE, NOT_AUTHORIZED, PASSWORD, FakeCamera
-from onveef import envelopes, parsers
+from onveef import envelopes, parsers, transport
 from onveef.aclient import AsyncOnvifClient
 from onveef.client import OnvifClient, OnvifCredentials, OnvifEndpoint
 from onveef.exceptions import (
     OnvifAuthError,
+    OnvifCapabilityMissingError,
     OnvifFaultError,
     OnvifPermissionError,
+    OnvifServiceUnavailableError,
     OnvifTimeoutError,
     OnvifTransportError,
 )
@@ -42,7 +44,13 @@ class _Blocking:
         member = getattr(self.client, name)
         if not inspect.iscoroutinefunction(member):
             return member
-        return lambda *args, **kwargs: self._loop.run_until_complete(member(*args, **kwargs))
+        return self.wrap(member)
+
+    def wrap(self, method: Callable[..., Any]) -> Callable[..., Any]:
+        return lambda *args, **kwargs: self.run(method(*args, **kwargs))
+
+    def run(self, awaitable: Any) -> Any:
+        return self._loop.run_until_complete(awaitable)
 
     def close(self) -> None:
         self._loop.run_until_complete(self.client.aclose())
@@ -59,15 +67,18 @@ def connect(request: pytest.FixtureRequest) -> Iterator[Connect]:
     """Build a client of either kind for a camera, or for any request handler."""
     opened: list[Any] = []
 
-    def build(camera: FakeCamera | Handler, *, discover: bool = False, **kwargs: Any) -> Any:
+    def build(
+        camera: FakeCamera | Handler, *, discover: bool = False, device: str = DEVICE, **kwargs: Any
+    ) -> Any:
         handler = camera.handler if isinstance(camera, FakeCamera) else camera
         kwargs.setdefault("credentials", OnvifCredentials("admin", PASSWORD))
         kwargs["transport"] = httpx2.MockTransport(handler)
         if discover:
             kwargs["host"] = DEVICE
         else:
-            services = {"device": DEVICE, "media": "http://cam/onvif/media"}
-            kwargs["endpoint"] = OnvifEndpoint(device_xaddr=DEVICE, services=services)
+            services = {"device": device, "media": "http://cam/onvif/media"}
+            services |= kwargs.pop("services", {})
+            kwargs["endpoint"] = OnvifEndpoint(device_xaddr=device, services=services)
         client: Any = (
             OnvifClient(**kwargs)
             if request.param == "sync"
@@ -165,6 +176,55 @@ def test_a_client_without_credentials_is_never_held_nor_proven(connect: Connect)
     assert camera.logins == ["", "", ""]
 
 
+@pytest.mark.parametrize("digest_only", [False, True])
+def test_a_password_corrected_in_place_lifts_the_hold(connect: Connect, digest_only: bool) -> None:
+    camera = FakeCamera(digest_only=digest_only)
+    credentials = OnvifCredentials("admin", "typo")
+    client = connect(camera, credentials=credentials)
+    with pytest.raises(OnvifAuthError):
+        client.get_device_information()
+    credentials.password = PASSWORD
+    assert client.get_device_information()["Manufacturer"] == "CP PLUS"
+    credentials.password = "typo again"
+    refused = camera.refused
+    with pytest.raises(OnvifAuthError) as failure:
+        client.get_device_information()
+    assert not isinstance(failure.value, OnvifPermissionError)
+    with pytest.raises(OnvifAuthError, match="not sent"):
+        client.get_device_information()
+    assert camera.refused <= refused + (2 if digest_only else 1)
+
+
+def test_a_subscription_ended_by_a_refusal_is_left_to_expire(connect: Connect) -> None:
+    """Unsubscribing would send the refused login once more."""
+    camera = FakeCamera()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        reply = camera.handler(request)
+        if FakeCamera.operation(request) == "CreatePullPointSubscription":
+            return FakeCamera.soap(
+                "<R><SubscriptionReference><Address>http://cam/onvif/subscription</Address>"
+                "</SubscriptionReference></R>"
+            )
+        return reply
+
+    client = connect(handler, services={"events": "http://cam/onvif/events"})
+    subscription = client.pull_point()
+    if isinstance(client, _Blocking):
+        pull, unsubscribe = client.wrap(subscription.pull), client.wrap(subscription.unsubscribe)
+        client.run(subscription.create())
+    else:
+        pull, unsubscribe = subscription.pull, subscription.unsubscribe
+    pull()
+    camera.password = "changed on the camera"
+    with pytest.raises(OnvifPermissionError):
+        pull()
+    unsubscribe()
+    assert not subscription.active
+    assert "Unsubscribe" not in camera.operations()
+    assert camera.refused == 1
+
+
 # -- a wrong password is not the same as too few rights -----------------------------------
 
 
@@ -179,6 +239,19 @@ def test_a_refusal_after_a_working_login_is_about_rights(connect: Connect) -> No
             client.get_users()
     assert client.get_device_information()["Manufacturer"] == "CP PLUS"
     assert camera.refused == 0
+
+
+@pytest.mark.parametrize("operation", ["get_hostname", "get_endpoint_reference"])
+def test_an_answer_anyone_gets_proves_no_password(connect: Connect, operation: str) -> None:
+    camera = FakeCamera(password="different", open_to_all=["GetHostname", "GetEndpointReference"])
+    client = connect(camera)
+    getattr(client, operation)()
+    assert not client.login_proven
+    for _ in range(4):
+        with pytest.raises(OnvifAuthError) as failure:
+            client.get_profiles()
+        assert not isinstance(failure.value, OnvifPermissionError)
+    assert camera.refused == 1
 
 
 def test_a_permission_error_is_still_an_auth_error() -> None:
@@ -216,10 +289,52 @@ def test_the_clock_is_read_before_the_first_login(connect: Connect, ahead_s: flo
     measured: list[float] = []
     client = connect(camera, discover=True, on_clock_resync=measured.append)
     assert client.get_profiles()[0]["token"] == "P0"
-    assert camera.operations() == ["GetSystemDateAndTime", "GetServices", "GetProfiles"]
+    assert camera.operations() == ["GetServices", "GetSystemDateAndTime", "GetProfiles"]
     assert camera.logins == ["", "", "ws"]
     assert camera.refused == 0
     assert measured == [pytest.approx(ahead_s, abs=2)]
+
+
+@pytest.mark.parametrize("discover", [True, False])
+def test_that_holds_for_a_first_call_without_discovery_too(
+    connect: Connect, discover: bool
+) -> None:
+    """The device service needs no discovery, so discovery is not the place to read the clock."""
+    camera = FakeCamera(ahead_s=3600)
+    client = connect(camera, discover=discover)
+    for _ in range(3):
+        assert client.get_device_information()["Manufacturer"] == "CP PLUS"
+    assert camera.operations() == ["GetSystemDateAndTime"] + ["GetDeviceInformation"] * 3
+    assert camera.refused == 0
+
+
+def test_the_clock_question_never_stands_in_the_way(connect: Connect) -> None:
+    """Services may be reachable where the device service is not."""
+    camera = FakeCamera()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.host == "elsewhere":
+            raise httpx2.ConnectError("no route", request=request)
+        return camera.handler(request)
+
+    for device in ("http://elsewhere/onvif/device_service", "http://", ""):
+        client = connect(handler, device=device)
+        assert [client.get_profiles()[0]["token"] for _ in range(2)] == ["P0", "P0"]
+
+
+def test_nothing_that_is_not_onvif_gets_a_login(connect: Connect) -> None:
+    sent: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request.content.decode())
+        return httpx2.Response(200, text="<html><body>Router login</body></html>")
+
+    client = connect(handler, discover=True)
+    for call in (client.get_device_information, client.get_device_information, client.get_users):
+        with pytest.raises(OnvifTransportError) as failure:
+            call()
+        assert failure.value.stage == "not_onvif"
+    assert not any("UsernameToken" in body for body in sent)
 
 
 def test_a_known_clock_is_not_read_again(connect: Connect) -> None:
@@ -253,8 +368,22 @@ def test_a_device_that_wants_a_login_for_everything_gets_one(connect: Connect) -
     camera = FakeCamera(open_reads=False)
     client = connect(camera, discover=True)
     assert client.get_profiles()[0]["token"] == "P0"
-    assert camera.logins == ["", "ws", "", "ws", "ws"]
+    assert camera.logins == ["", "", "ws", "ws"]
     assert camera.refused == 0
+
+
+def test_the_clock_is_never_asked_with_a_login(connect: Connect) -> None:
+    """A device that wants one would check its stamp against the very clock being asked for."""
+    camera = FakeCamera(open_reads=False)
+    client = connect(camera)
+    client.get_device_information()
+    camera.ahead_s = 600
+    _inner(client)._clock_checked_at -= 120
+    with pytest.raises(OnvifPermissionError):
+        client.get_device_information()
+    clock = [i for i, name in enumerate(camera.operations()) if name == "GetSystemDateAndTime"]
+    assert [camera.logins[i] for i in clock] == ["", ""]
+    assert camera.refused == 1
 
 
 def test_a_wrong_password_there_is_still_sent_only_once(connect: Connect) -> None:
@@ -275,7 +404,7 @@ def test_one_request_carries_one_login(connect: Connect) -> None:
     client = connect(camera)
     client.get_device_information()
     client.get_device_information()
-    assert camera.logins == ["ws", "", "http", "http"]
+    assert camera.logins == ["", "ws", "", "http", "http"]
 
 
 def test_a_wrong_password_costs_one_login_of_each_kind(connect: Connect) -> None:
@@ -285,6 +414,50 @@ def test_a_wrong_password_costs_one_login_of_each_kind(connect: Connect) -> None
         with pytest.raises(OnvifAuthError):
             client.get_device_information()
     assert [login for login in camera.logins if login] == ["ws", "http"]
+
+
+def test_basic_is_sent_only_when_asked_for(connect: Connect) -> None:
+    """It is the password in readable form, and one more refused login."""
+    offered: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        offered.append(request.headers.get("Authorization", "").split(" ")[0])
+        return httpx2.Response(401, headers=challenge)
+
+    challenge: dict[str, str] = {}
+    with pytest.raises(OnvifAuthError):
+        connect(handler).get_users()
+    assert offered == ["", ""]
+    offered.clear()
+    challenge["WWW-Authenticate"] = 'Basic realm="cam"'
+    with pytest.raises(OnvifAuthError):
+        connect(handler).get_users()
+    assert offered == ["", "", "Basic"]
+
+
+@pytest.mark.parametrize(
+    ("challenge", "offered"),
+    [
+        ('Digest realm="cam", nonce="n"', ["DigestAuth"]),
+        ('Basic realm="cam"', ["DigestAuth", "BasicAuth"]),
+        ("", ["DigestAuth", "BasicAuth"]),
+    ],
+)
+def test_a_refused_snapshot_is_not_asked_for_again_in_plain_text(
+    monkeypatch: pytest.MonkeyPatch, challenge: str, offered: list[str]
+) -> None:
+    seen: list[str] = []
+
+    def refuse(*, auth: httpx2.Auth, **_: Any) -> tuple[int, bytes, str]:
+        seen.append(type(auth).__name__)
+        return 401, b"", challenge
+
+    monkeypatch.setattr(transport, "_snapshot_get", refuse)
+    with pytest.raises(OnvifAuthError):
+        transport.fetch_snapshot_bytes(
+            snapshot_uri="http://cam/snapshot.jpg", credentials=OnvifCredentials("admin", "x")
+        )
+    assert seen == offered
 
 
 def test_a_request_that_must_not_log_in_ignores_a_challenge(connect: Connect) -> None:
@@ -370,6 +543,51 @@ def test_a_free_wording_for_a_wrong_clock_is_recovered_from(connect: Connect) ->
     assert connect(camera).get_device_information()["Manufacturer"] == "CP PLUS"
 
 
+def _coded(code: str, text: str) -> str:
+    return (
+        f"<s:Fault><s:Code><s:Value>s:Sender</s:Value><s:Subcode><s:Value>{code}</s:Value>"
+        f"</s:Subcode></s:Code><s:Reason><s:Text>{text}</s:Text></s:Reason></s:Fault>"
+    )
+
+
+@pytest.mark.parametrize("proven", [False, True])
+def test_a_password_the_device_finds_too_weak_is_not_a_refused_login(
+    connect: Connect, proven: bool
+) -> None:
+    camera = FakeCamera()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if FakeCamera.operation(request) == "CreateUsers":
+            return FakeCamera.soap(_coded("ter:PasswordTooWeak", "Invalid password"), status=400)
+        return camera.handler(request)
+
+    client = connect(handler, password_text_fallback=True)
+    if proven:
+        client.get_device_information()
+    with pytest.raises(OnvifFaultError, match="Invalid password"):
+        client.create_user(username="guest", password="1", user_level="User")
+    assert client.get_device_information()["Manufacturer"] == "CP PLUS"
+    assert not any("#PasswordText" in r.content.decode() for r in camera.requests)
+
+
+@pytest.mark.parametrize(
+    ("operation", "text"),
+    [
+        ("SetUser", "Invalid username"),
+        ("FindEvents", "Invalid timestamp in StartPoint"),
+        ("GetReplayUri", "Timestamp out of range"),
+        ("SetClientCertificateMode", "Client authentication is not supported"),
+    ],
+)
+def test_loose_words_about_the_request_itself(operation: str, text: str) -> None:
+    named = ENVELOPE.format(body=_coded("ter:InvalidArgVal", text))
+    assert not parsers.fault_is_auth(named, operation)
+    assert parsers.fault_is_auth(named, "GetProfiles")
+    unnamed = ENVELOPE.format(body=_reason(text))
+    assert parsers.fault_is_auth(unnamed, operation), "could be the login: do not repeat it"
+    assert not parsers.fault_is_auth(unnamed, operation, login_proven=True)
+
+
 def test_access_control_credentials_are_not_a_login() -> None:
     """There a credential is a card: "not found" must not read as a refused password."""
     fault = ENVELOPE.format(body=_reason("Credential token not found"))
@@ -420,7 +638,7 @@ def test_a_device_that_answered_before_is_only_busy(connect: Connect) -> None:
             raise httpx2.ConnectTimeout("queue full", request=request)
         return camera.handler(request)
 
-    client = connect(handler, retries=2)
+    client = connect(handler, retries=2, clock_offset_s=0.0)
     client.get_device_information()
     with pytest.raises(OnvifTimeoutError) as failure:
         client.get_device_information()
@@ -439,7 +657,7 @@ def test_connecting_to_an_unreachable_host_says_so_every_time(
         with pytest.raises(OnvifTransportError) as failure:
             call()
         assert failure.value.stage == "connect"
-    assert calls == ["GetSystemDateAndTime"] * 3
+    assert calls == ["GetServices"] * 3
 
 
 def test_a_device_is_discovered_once_it_is_back(connect: Connect) -> None:
@@ -458,6 +676,57 @@ def test_a_device_is_discovered_once_it_is_back(connect: Connect) -> None:
     assert client.get_profiles()[0]["token"] == "P0"
 
 
+def test_a_device_too_busy_to_list_its_services_is_asked_again(connect: Connect) -> None:
+    camera = FakeCamera()
+    busy = [True]
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if busy[0] and FakeCamera.operation(request) == "GetServices":
+            return httpx2.Response(503)
+        return camera.handler(request)
+
+    client = connect(handler, discover=True, retries=0)
+    client.connect()
+    with pytest.raises(OnvifServiceUnavailableError):
+        client.get_profiles()
+    busy[0] = False
+    assert client.get_profiles()[0]["token"] == "P0"
+
+
+def test_an_open_circuit_breaker_does_not_end_discovery(connect: Connect) -> None:
+    camera = FakeCamera()
+    away = [True]
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if away[0]:
+            raise httpx2.ConnectError("off", request=request)
+        return camera.handler(request)
+
+    client = connect(handler, discover=True, breaker_key="cam", breaker_threshold=2)
+    for expected in ("could not connect", "could not connect", "breaker open"):
+        with pytest.raises(OnvifTransportError, match=expected):
+            client.get_profiles()
+    away[0] = False
+    _inner(client)._breaker.record_success("cam")
+    assert client.get_profiles()[0]["token"] == "P0"
+
+
+def test_a_device_without_a_service_list_is_asked_once(connect: Connect) -> None:
+    camera = FakeCamera()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if FakeCamera.operation(request) in ("GetServices", "GetCapabilities"):
+            camera.requests.append(request)
+            return FakeCamera.soap(_coded("ter:ActionNotSupported", "Not implemented"), status=500)
+        return camera.handler(request)
+
+    client = connect(handler, discover=True)
+    for _ in range(3):
+        with pytest.raises(OnvifCapabilityMissingError):
+            client.get_profiles()
+    assert camera.operations() == ["GetServices"]
+
+
 @pytest.mark.parametrize(
     ("status", "body"),
     [
@@ -471,9 +740,16 @@ def test_a_device_is_discovered_once_it_is_back(connect: Connect) -> None:
 )
 def test_a_web_server_is_not_a_camera(connect: Connect, status: int, body: str) -> None:
     client = connect(lambda _request: httpx2.Response(status, text=body), discover=True)
+    assert not client.connect().endpoint.services
     with pytest.raises(OnvifTransportError, match="not an ONVIF service") as failure:
-        client.connect()
+        client.get_profiles()
     assert failure.value.stage == "not_onvif"
+
+
+def test_a_mime_message_is_not_taken_for_a_web_page(connect: Connect) -> None:
+    """Some devices send a log as an attachment."""
+    client = connect(lambda _request: httpx2.Response(200, text="--b\r\nContent-ID: <x>\r\n"))
+    assert client.get_users() == []
 
 
 def test_a_byte_order_mark_does_not_hide_the_xml(connect: Connect) -> None:
@@ -482,9 +758,9 @@ def test_a_byte_order_mark_does_not_hide_the_xml(connect: Connect) -> None:
 
 
 def test_an_empty_answer_is_fine_after_a_write(connect: Connect) -> None:
-    client = connect(lambda _request: httpx2.Response(200, text=""))
+    client = connect(lambda _request: httpx2.Response(200, text=""), clock_offset_s=0.0)
     client.set_hostname("cam-1")
-    refusing = connect(lambda _request: httpx2.Response(403, text=""))
+    refusing = connect(lambda _request: httpx2.Response(403, text=""), clock_offset_s=0.0)
     with pytest.raises(OnvifTransportError):
         refusing.set_hostname("cam-1")
 
@@ -517,4 +793,4 @@ def test_the_escape_hatch_can_still_force_a_login(connect: Connect) -> None:
     client.call(
         service="device", operation="GetSystemDateAndTime", body_inner=body, require_auth=True
     )
-    assert camera.logins == ["ws"]
+    assert camera.logins == ["", "ws"]

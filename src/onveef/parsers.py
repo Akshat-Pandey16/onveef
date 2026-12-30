@@ -2190,27 +2190,41 @@ _AUTH_FAULT_MARKERS = (
 )
 """Mean a refused login wherever they appear in a fault."""
 
-_AUTH_REASON_MARKERS = (
+_AUTH_REASON_MARKERS = ("wsse", "usernametoken", "security token", "time check", "nonce")
+"""Mean a refused login in the reason a device gives, which vendors word freely."""
+
+_AUTH_LOOSE_MARKERS = (
     "authorization",
     "authentication",
-    "wsse",
-    "usernametoken",
-    "security token",
-    "time check",
     "timestamp",
-    "nonce",
     "invalid username",
     "invalid password",
     "wrong password",
 )
-"""Mean a refused login in the reason a device gives, which vendors word freely."""
+"""Mean one too, unless the request itself was about such things."""
 
 _ACCESS_CONTROL_OPERATION = re.compile(
     "Credential|AccessProfile|AccessPoint|Area|Door|Schedule|SpecialDay"
 )
+_OPERATION_ABOUT_LOGINS_OR_TIMES = re.compile(
+    r"(Create|Set|Delete)\w*User|Password|Authentication|Certificate|Dot1|SetNetworkInterfaces"
+    r"|SetSystemDateAndTime|^Find|SearchResults|Replay"
+)
+_GENERIC_FAULT_CODES = frozenset(
+    {"sender", "receiver", "client", "server", "mustunderstand", "versionmismatch", ""}
+)
 
 
-def fault_is_auth(xml: str | bytes, operation: str = "") -> bool:
+def _names_a_cause(fault: ET.Element) -> bool:
+    """Whether a fault carries a code of its own (``ter:PasswordTooWeak``), not just SOAP's."""
+    codes = find_all_local(fault, "Value") + find_all_local(fault, "faultcode")
+    return any(
+        (code.text or "").strip().rpartition(":")[2].lower() not in _GENERIC_FAULT_CODES
+        for code in codes
+    )
+
+
+def fault_is_auth(xml: str | bytes, operation: str = "", *, login_proven: bool = False) -> bool:
     """Return ``True`` if a response carries a SOAP fault that rejects the credentials.
 
     Looks at the whole fault — code, subcodes and reason — because cameras disagree on
@@ -2220,8 +2234,13 @@ def fault_is_auth(xml: str | bytes, operation: str = "") -> bool:
     clock window — which is exactly the case clock-skew recovery has to catch. Some send
     no code at all, only a reason such as "Wsse authorized time check failed".
 
-    ``operation`` is the request that was refused. Access-control devices manage
-    *credentials* (cards, codes), so there that word says nothing about the login.
+    Args:
+        xml: The response.
+        operation: The request it answers. "Invalid password" refuses the login, but not when
+            the request was to create a user; access-control devices call their cards and
+            codes *credentials*.
+        login_proven: Whether the device has accepted this login before, so that loose
+            wording about the subject of the request cannot mean the login.
     """
     root = parse_xml(xml)
     if root is None:
@@ -2235,7 +2254,11 @@ def fault_is_auth(xml: str | bytes, operation: str = "") -> bool:
     reason = parse_fault(xml).lower()
     if any(marker in reason for marker in _AUTH_REASON_MARKERS):
         return True
-    return "credential" in reason and not _ACCESS_CONTROL_OPERATION.search(operation)
+    if not any(marker in reason for marker in _AUTH_LOOSE_MARKERS):
+        return "credential" in reason and not _ACCESS_CONTROL_OPERATION.search(operation)
+    if not _OPERATION_ABOUT_LOGINS_OR_TIMES.search(operation):
+        return True
+    return not (login_proven or _names_a_cause(fault))
 
 
 def parse_recordings(xml: str) -> list[dict[str, Any]]:
