@@ -1274,7 +1274,7 @@ docs = [
 requires-dist = [
     { name = "build", marker = "extra == 'dev'", specifier = ">=1.2" },
     { name = "commitizen", marker = "extra == 'dev'", specifier = ">=4.16" },
-    { name = "defusedxml", specifier = ">=0.7" },
+    { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "httpx2", marker = "python_full_version < '3.11'", specifier = ">=2.14" },
     { name = "httpx2", marker = "python_full_version >= '3.11'", specifier = ">=2.16.1" },
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.5" },

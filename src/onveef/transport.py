@@ -1187,10 +1187,10 @@ def fetch_snapshot_bytes(
     timeout_s: float = 8.0,
     verify_tls: bool | str | ssl.SSLContext = True,
 ) -> tuple[bytes, str]:
-    """Fetch a JPEG snapshot from a snapshot URI using HTTP Digest auth.
+    """Fetch a JPEG snapshot from a snapshot URI using HTTP Digest (then Basic) auth.
 
-    Basic is used for a device that asks for it, or that refuses without saying what it wants;
-    never after a refused Digest, which would be the same wrong password again, readable.
+    Basic follows only when the device offers it, or refuses without saying what it wants.
+    Anywhere else it would be the same wrong password once more, in readable form.
 
     Args:
         snapshot_uri: The URI returned by ``GetSnapshotUri``.

@@ -173,7 +173,7 @@ methods return it as nested dicts with every element the device sent (attributes
 and write it back complete:
 
 ```python
-category = "VideoEncoderConfiguration"  # or VideoSource, AudioEncoder, Metadata, ...
+category = "VideoEncoderConfiguration"  # or VideoSourceConfiguration, MetadataConfiguration, ...
 encoder = cam.get_configurations_tree(category=category)[0]
 encoder["RateControl"]["BitrateLimit"] = 2048
 cam.set_configuration_tree(category=category, configuration=encoder)
@@ -247,9 +247,9 @@ answers with an HTTP `401` challenge gets HTTP Digest or Basic instead.
 
 Cameras lock an account after a few refused logins, so the client spends as few as it can:
 
-- Before its first login it reads the device clock with an unauthenticated
-  `GetSystemDateAndTime` and signs on that clock. `GetServices` and `GetCapabilities` are
-  sent without a login too, unless the device insists on one.
+- Before its first login it asks the device for its time, without a login, and signs on that
+  clock. `GetServices` and `GetCapabilities` are sent without a login too, unless the device
+  insists on one.
 - A refused login is not sent again for five minutes. Calls in that time raise
   `OnvifAuthError` with `stage == "held"` without asking the device. Set the time with
   `auth_refusal_cooldown_s`.
@@ -259,8 +259,10 @@ Cameras lock an account after a few refused logins, so the client spends as few 
 - Once a login has worked (`cam.login_proven`), a refusal is about the account's rights. It
   raises `OnvifPermissionError`, a subclass of `OnvifAuthError`, and holds nothing back.
 
-Each call you start before the first one has succeeded is a login of its own, so make one
-call first and only then run several at once.
+Until a login has worked, missing rights look exactly like a wrong password, so a refusal on
+the very first call holds the login back in both cases. And each call you start before the
+first one has succeeded is a login of its own: make one call every account may make, such as
+`get_profiles()`, and only then run several at once.
 
 Save `cam.clock_offset_s` (or receive it through `on_clock_resync`) and pass it to the next
 client for the same device, so that client signs on the right clock without asking:
@@ -274,12 +276,12 @@ cam = OnvifClient(host, 80, user, password, clock_offset_s=saved_offset,
 |---|---|---|
 | `verify_tls` | `True` | TLS verification. Also accepts `False`, a CA bundle path or an `ssl.SSLContext`; pin a self-signed certificate rather than turning verification off. |
 | `rewrite_host` | `True` | Rewrite service, subscription and media URLs to the host you connected to. |
-| `http_auth` | `"auto"` | HTTP auth for a `401` challenge: `"auto"` (Digest, then Basic), `"digest"`, `"basic"` or `"none"`. Sent instead of the WS-Security header. After the first challenge, later requests send it up front. |
+| `http_auth` | `"auto"` | HTTP auth for a `401` challenge: `"auto"` (what the device asks for, Digest before Basic), `"digest"`, `"basic"` or `"none"`. Sent instead of the WS-Security header. After the first challenge, later requests send it up front. |
 | `ws_security_with_http_auth` | `False` | Send the WS-Security header together with HTTP auth, for the rare device that insists on both. A device that checks both then counts a wrong password twice. |
 | `auth_refusal_cooldown_s` | `300` | Seconds a login the device refused is not sent again. `0` turns this off. |
 | `password_text` | `False` | Send the WS-Security password as `PasswordText` (plain text) instead of a digest. |
 | `password_text_fallback` | `False` | After a refused digest login, retry with `PasswordText`, and keep using it if it works. Over plain HTTP this sends the password in clear text, so enable it per device. |
-| `clock_offset_s` | `None` | Seconds the device clock is ahead of this host, for example a value saved from an earlier client. `None` reads the device clock before the first login. |
+| `clock_offset_s` | `None` | Seconds the device clock is ahead of this host, for example a value saved from an earlier client. `None` reads the device clock before the first login; `0.0` signs on this host's clock, for a device that reports a wrong time but expects the right one. |
 | `on_clock_resync` | `None` | Called with the offset each time the client measures the device clock. |
 | `ws_timestamp` | `False` | Add a `wsu:Timestamp` (`Created` and `Expires`) to the security header, for strict devices. |
 | `retries` | `2` | Retries with jittered backoff after transient failures, for read operations (`Get*`, `Find*`) only. |
@@ -300,8 +302,8 @@ is `retryable`, and a `stage` that says how far the request got:
 | `"held"` | Not sent, because the device refused this login moments ago. |
 | `""` | Everything else: the class and message say what happened. |
 
-Snapshots (`get_snapshot()`, `fetch_snapshot_bytes()`) use HTTP Digest with a Basic fallback
-and verify TLS by default. Logs go to the `onveef` logger; at `DEBUG` it shows retries, auth
+Snapshots (`get_snapshot()`, `fetch_snapshot_bytes()`) use HTTP Digest, then Basic if the
+device offers it, and verify TLS by default. Logs go to the `onveef` logger; at `DEBUG` it shows retries, auth
 fallbacks and clock resyncs.
 
 ## ONVIF coverage

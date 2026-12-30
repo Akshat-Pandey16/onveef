@@ -22,9 +22,9 @@ notes. These pages are the generated API reference and the CLI manual.
 
 ## Four things worth knowing
 
-**Refused logins are rationed.** Cameras lock an account after a few. The client reads the
-device's clock before it signs anything, and does not repeat a login the device refused for
-five minutes.
+**Refused logins are rationed.** Cameras lock an account after a few. The client asks for the
+device's time before it signs anything, and does not repeat a login the device refused for five
+minutes.
 
 **Addresses the device reports are repaired.** Cameras advertise their own idea of their
 address, which is wrong behind NAT, a port forward or a Docker bridge. Every reported
