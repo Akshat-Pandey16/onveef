@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -77,13 +78,14 @@ class DeviceOperations(AsyncTransport):
         )
         return parsers.parse_users(xml)
 
-    async def system_reboot(self) -> None:
-        """Reboot the device."""
-        await self.call(
+    async def system_reboot(self) -> str:
+        """Reboot the device; return the message it acknowledges with (``""`` if none)."""
+        xml = await self.call(
             service="device",
             operation="SystemReboot",
             body_inner=envelopes.device_system_reboot(),
         )
+        return parsers.parse_text_element(xml, "Message")
 
     async def system_factory_default(self, *, hard: bool = False) -> None:
         """Reset the device to factory defaults (``hard`` for a full reset)."""
@@ -130,9 +132,12 @@ class DeviceOperations(AsyncTransport):
         ipv4_address: str = "",
         prefix_length: int = 24,
         mtu: int | None = None,
-    ) -> None:
-        """Configure a network interface's enable/DHCP/IPv4/MTU settings."""
-        await self.call(
+    ) -> bool:
+        """Configure a network interface; return whether the device needs a reboot to apply it.
+
+        The device may become unreachable at its old address as soon as it has answered.
+        """
+        xml = await self.call(
             service="device",
             operation="SetNetworkInterfaces",
             body_inner=envelopes.device_set_network_interface(
@@ -144,6 +149,7 @@ class DeviceOperations(AsyncTransport):
                 mtu=mtu,
             ),
         )
+        return parsers.parse_text_element(xml, "RebootNeeded").lower() in ("true", "1")
 
     async def get_network_protocols(self) -> list[dict[str, Any]]:
         """Return the device's network protocols (HTTP/HTTPS/RTSP ports and enable flags)."""
@@ -194,6 +200,7 @@ class DeviceOperations(AsyncTransport):
         from_dhcp: bool,
         ipv4_servers: list[str],
         search_domains: list[str],
+        ipv6_servers: Sequence[str] = (),
     ) -> None:
         """Set the device's DNS servers and search domains."""
         await self.call(
@@ -203,6 +210,7 @@ class DeviceOperations(AsyncTransport):
                 from_dhcp=from_dhcp,
                 ipv4_servers=ipv4_servers,
                 search_domains=search_domains,
+                ipv6_servers=ipv6_servers,
             ),
         )
 
@@ -215,12 +223,16 @@ class DeviceOperations(AsyncTransport):
         )
         return parsers.parse_ntp(xml)
 
-    async def set_ntp(self, *, from_dhcp: bool, ipv4_servers: list[str]) -> None:
+    async def set_ntp(
+        self, *, from_dhcp: bool, ipv4_servers: list[str], dns_names: Sequence[str] = ()
+    ) -> None:
         """Set the device's NTP servers."""
         await self.call(
             service="device",
             operation="SetNTP",
-            body_inner=envelopes.device_set_ntp(from_dhcp=from_dhcp, ipv4_servers=ipv4_servers),
+            body_inner=envelopes.device_set_ntp(
+                from_dhcp=from_dhcp, ipv4_servers=ipv4_servers, dns_names=dns_names
+            ),
         )
 
     async def get_scopes(self) -> list[dict[str, str]]:
@@ -497,3 +509,46 @@ class DeviceOperations(AsyncTransport):
         if account["username"].lower() == self._credentials.username.lower():
             self._use_password(new_password)
         return str(account["username"])
+
+    async def get_capabilities_tree(self) -> dict[str, Any]:
+        """Return the whole ``GetCapabilities`` answer as a nested dict (IO counts, flags, XAddrs)."""
+        xml = await self.call(
+            service="device",
+            operation="GetCapabilities",
+            body_inner=envelopes.device_get_capabilities(),
+        )
+        return parsers.parse_named_element(xml, "Capabilities")
+
+    async def get_discovery_mode(self) -> str:
+        """Return whether the device answers WS-Discovery: ``Discoverable`` or ``NonDiscoverable``."""
+        xml = await self.call(
+            service="device",
+            operation="GetDiscoveryMode",
+            body_inner=envelopes.device_get_discovery_mode(),
+        )
+        return parsers.parse_text_element(xml, "DiscoveryMode")
+
+    async def set_discovery_mode(self, *, mode: str) -> None:
+        """Turn WS-Discovery on the device on (``Discoverable``) or off (``NonDiscoverable``)."""
+        await self.call(
+            service="device",
+            operation="SetDiscoveryMode",
+            body_inner=envelopes.device_set_discovery_mode(mode=mode),
+        )
+
+    async def set_zero_configuration(self, *, token: str, enabled: bool) -> None:
+        """Turn the link-local address of the network interface ``token`` on or off."""
+        await self.call(
+            service="device",
+            operation="SetZeroConfiguration",
+            body_inner=envelopes.device_set_zero_configuration(token=token, enabled=enabled),
+        )
+
+    async def get_digital_input_configuration_options(self, *, token: str = "") -> dict[str, Any]:
+        """Return the idle states digital inputs accept, as a nested dict (DeviceIO service)."""
+        xml = await self.call(
+            service="deviceio",
+            operation="GetDigitalInputConfigurationOptions",
+            body_inner=envelopes.device_get_digital_input_configuration_options(token=token),
+        )
+        return parsers.parse_named_element(xml, "DigitalInputOptions")

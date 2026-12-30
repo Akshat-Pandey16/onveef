@@ -178,3 +178,26 @@ class ImagingOperations(SyncTransport):
             body_inner=envelopes.imaging_get_move_options(video_source_token=video_source_token),
         )
         return parsers.parse_imaging_move_options(xml)
+
+    def imaging_get_settings_tree(self, *, video_source_token: str) -> dict[str, Any]:
+        """Return the current ``ImagingSettings`` as a nested dict, extensions included."""
+        xml = self.call(
+            service="imaging",
+            operation="GetImagingSettings",
+            body_inner=envelopes.imaging_get_settings(video_source_token=video_source_token),
+        )
+        return parsers.parse_named_element(xml, "ImagingSettings")
+
+    def imaging_set_settings_tree(
+        self, *, video_source_token: str, settings: dict[str, Any], force_persistence: bool = True
+    ) -> None:
+        """Write a whole settings tree: :meth:`imaging_get_settings_tree` output with your edits."""
+        self.call(
+            service="imaging",
+            operation="SetImagingSettings",
+            body_inner=envelopes.imaging_set_settings_tree(
+                video_source_token=video_source_token,
+                settings=settings,
+                force_persistence=force_persistence,
+            ),
+        )

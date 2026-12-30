@@ -125,7 +125,7 @@ uv run --isolated --with onveef \
   --extra-index-url https://pypi.org/simple/ \
   python -c "import onveef, onveef.wsdiscovery; print('ok', onveef.__version__)"
 ```
-(The extra index lets deps like `httpx`/`defusedxml` resolve from real PyPI.)
+(The extra index lets deps like `httpx2`/`defusedxml` resolve from real PyPI.)
 
 **When TestPyPI looks right, push to real PyPI:**
 ```bash
@@ -147,7 +147,7 @@ stored anywhere**:
 
 | Workflow | Trigger | Does |
 |---|---|---|
-| `ci.yml` | every push / PR to `main` | ruff + mypy + pytest on Python 3.10–3.13 |
+| `ci.yml` | every push / PR to `main` | ruff + mypy + pytest on Python 3.10–3.15 |
 | `bump.yml` | manual (**Actions → Bump version → Run**) | `cz bump` → updates `__init__.py` + `CHANGELOG.md`, commits, tags `vX.Y.Z`, pushes |
 | `release.yml` | a pushed `vX.Y.Z` tag | build → `twine check` → publish to PyPI → GitHub Release |
 

@@ -1,162 +1,41 @@
-"""Logins a device wrongly refuses: clock skew, HTTP Digest, and how cameras say "no".
-
-The fake camera below is modelled on a CP Plus (Dahua OEM) unit: it checks the
-WS-Security ``Created`` stamp against its own clock on *every* request it authenticates —
-including ``GetSystemDateAndTime``, the very call that measures the skew — and answers a
-refused login with HTTP 400 and ``ter:NotAuthorized`` / "…the sender is not authorized",
-a reason that matches neither ``NotAuthorized`` nor ``Sender not Authorized`` literally.
-"""
+"""Logins a device wrongly refuses: clock skew, HTTP Digest, and how cameras say "no"."""
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import re
 import time
-import uuid
 from datetime import datetime, timedelta, timezone
 
-import httpx
+import httpx2
 import pytest
 
+from fakecamera import DEVICE, ENVELOPE, NOT_AUTHORIZED, PASSWORD, FakeCamera
 from onveef import parsers
 from onveef.aclient import AsyncOnvifClient
 from onveef.client import OnvifClient, OnvifCredentials, OnvifEndpoint
 from onveef.exceptions import OnvifAuthError, OnvifFaultError
 
-_DEVICE = "http://cam/onvif/device_service"
-_PASSWORD = "Lediscet@123"
-_REALM = "Login to 4b1f"
-_ENVELOPE = (
-    '<?xml version="1.0" encoding="UTF-8"?>'
-    '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
-    'xmlns:tt="http://www.onvif.org/ver10/schema" '
-    'xmlns:tds="http://www.onvif.org/ver10/device/wsdl" '
-    'xmlns:ter="http://www.onvif.org/ver10/error"><s:Body>{body}</s:Body></s:Envelope>'
-)
-_NOT_AUTHORIZED = (
-    "<s:Fault><s:Code><s:Value>s:Sender</s:Value><s:Subcode><s:Value>ter:NotAuthorized"
-    '</s:Value></s:Subcode></s:Code><s:Reason><s:Text xml:lang="en">The action requested '
-    "requires authorization and the sender is not authorized</s:Text></s:Reason></s:Fault>"
-)
-
-
-def _md5(value: str) -> str:
-    return hashlib.md5(value.encode(), usedforsecurity=False).hexdigest()
-
-
-class FakeCamera:
-    """A camera with its own clock that checks every login it is sent."""
-
-    def __init__(
-        self, *, ahead_s: float = 0.0, digest_only: bool = False, password: str = _PASSWORD
-    ) -> None:
-        self.ahead_s = ahead_s
-        self.digest_only = digest_only
-        self.password = password
-        self.nonce = uuid.uuid4().hex
-        self.requests: list[httpx.Request] = []
-
-    def operations(self) -> list[str]:
-        return [self._operation(request) for request in self.requests]
-
-    @staticmethod
-    def _operation(request: httpx.Request) -> str:
-        match = re.search(r"<s:Body><(?:\w+:)?(\w+)", request.content.decode())
-        return match.group(1) if match else ""
-
-    def handler(self, request: httpx.Request) -> httpx.Response:
-        self.requests.append(request)
-        body = request.content.decode()
-        now = datetime.now(timezone.utc) + timedelta(seconds=self.ahead_s)
-        operation = self._operation(request)
-        if operation == "GetSystemDateAndTime" and "UsernameToken" not in body:
-            return self._soap(
-                "<tds:GetSystemDateAndTimeResponse><tds:SystemDateAndTime><tt:UTCDateTime>"
-                f"<tt:Time><tt:Hour>{now.hour}</tt:Hour><tt:Minute>{now.minute}</tt:Minute>"
-                f"<tt:Second>{now.second}</tt:Second></tt:Time><tt:Date><tt:Year>{now.year}"
-                f"</tt:Year><tt:Month>{now.month}</tt:Month><tt:Day>{now.day}</tt:Day></tt:Date>"
-                "</tt:UTCDateTime></tds:SystemDateAndTime></tds:GetSystemDateAndTimeResponse>"
-            )
-        authorized = (
-            self._digest_ok(request) if self.digest_only else self._ws_security_ok(body, now)
-        )
-        if authorized:
-            return self._soap(
-                "<tds:GetDeviceInformationResponse><tds:Manufacturer>CP PLUS</tds:Manufacturer>"
-                "<tds:Model>CP-UNC-TA21PL3</tds:Model></tds:GetDeviceInformationResponse>"
-            )
-        if self.digest_only:
-            return httpx.Response(
-                401,
-                headers={
-                    "WWW-Authenticate": (
-                        f'Digest realm="{_REALM}",qop="auth", algorithm="MD5", '
-                        f'nonce="{self.nonce}", opaque="", stale="false"'
-                    )
-                },
-            )
-        return self._soap(_NOT_AUTHORIZED, status=400)
-
-    @staticmethod
-    def _soap(body: str, status: int = 200) -> httpx.Response:
-        return httpx.Response(
-            status,
-            text=_ENVELOPE.format(body=body),
-            headers={"Content-Type": "application/soap+xml; charset=utf-8"},
-        )
-
-    def _ws_security_ok(self, body: str, now: datetime) -> bool:
-        nonce = re.search(r"<wsse:Nonce[^>]*>([^<]+)<", body)
-        created = re.search(r"<wsu:Created>([^<]+)<", body)
-        digest = re.search(r"<wsse:Password[^>]*>([^<]+)<", body)
-        if not (nonce and created and digest):
-            return False
-        expected = hashlib.sha1(
-            base64.b64decode(nonce.group(1)) + created.group(1).encode() + self.password.encode(),
-            usedforsecurity=False,
-        ).digest()
-        stamp = datetime.strptime(created.group(1), "%Y-%m-%dT%H:%M:%S.000Z").replace(
-            tzinfo=timezone.utc
-        )
-        fresh = abs((stamp - now).total_seconds()) <= 5
-        return fresh and base64.b64encode(expected).decode() == digest.group(1)
-
-    def _digest_ok(self, request: httpx.Request) -> bool:
-        header = request.headers.get("Authorization", "")
-        if not header.startswith("Digest "):
-            return False
-        fields = dict(re.findall(r'(\w+)="?([^",]*)"?', header[len("Digest ") :]))
-        ha1 = _md5(f"{fields.get('username')}:{_REALM}:{self.password}")
-        ha2 = _md5(f"POST:{fields.get('uri')}")
-        expected = _md5(
-            f"{ha1}:{fields.get('nonce')}:{fields.get('nc')}:{fields.get('cnonce')}:"
-            f"{fields.get('qop')}:{ha2}"
-        )
-        return fields.get("username") == "admin" and fields.get("response") == expected
-
 
 def _client(camera: FakeCamera, **kwargs: object) -> OnvifClient:
     return OnvifClient(
-        endpoint=OnvifEndpoint(device_xaddr=_DEVICE, services={"device": _DEVICE}),
-        credentials=OnvifCredentials("admin", _PASSWORD),
-        transport=httpx.MockTransport(camera.handler),
+        endpoint=OnvifEndpoint(device_xaddr=DEVICE, services={"device": DEVICE}),
+        credentials=OnvifCredentials("admin", PASSWORD),
+        transport=httpx2.MockTransport(camera.handler),
         **kwargs,  # type: ignore[arg-type]
     )
 
 
 def _async_client(camera: FakeCamera, **kwargs: object) -> AsyncOnvifClient:
     return AsyncOnvifClient(
-        endpoint=OnvifEndpoint(device_xaddr=_DEVICE, services={"device": _DEVICE}),
-        credentials=OnvifCredentials("admin", _PASSWORD),
-        transport=httpx.MockTransport(camera.handler),
+        endpoint=OnvifEndpoint(device_xaddr=DEVICE, services={"device": DEVICE}),
+        credentials=OnvifCredentials("admin", PASSWORD),
+        transport=httpx2.MockTransport(camera.handler),
         **kwargs,  # type: ignore[arg-type]
     )
 
 
 def test_the_camera_refusal_is_recognised_as_an_auth_error() -> None:
     """HTTP 400 + "…the sender is not authorized" used to surface as a generic fault."""
-    assert parsers.fault_is_auth(_ENVELOPE.format(body=_NOT_AUTHORIZED))
+    assert parsers.fault_is_auth(ENVELOPE.format(body=NOT_AUTHORIZED))
 
 
 @pytest.mark.parametrize(
@@ -174,12 +53,12 @@ def test_the_camera_refusal_is_recognised_as_an_auth_error() -> None:
     ],
 )
 def test_every_spelling_of_a_refused_login_is_an_auth_error(fault: str) -> None:
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(500, text=_ENVELOPE.format(body=fault))
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(500, text=ENVELOPE.format(body=fault))
 
     client = OnvifClient(
-        endpoint=OnvifEndpoint(device_xaddr=_DEVICE, services={"device": _DEVICE}),
-        transport=httpx.MockTransport(handler),
+        endpoint=OnvifEndpoint(device_xaddr=DEVICE, services={"device": DEVICE}),
+        transport=httpx2.MockTransport(handler),
     )
     with client, pytest.raises(OnvifAuthError):
         client.get_hostname()
@@ -191,11 +70,11 @@ def test_a_fault_that_is_not_about_the_login_is_still_a_fault() -> None:
         "</s:Value></s:Subcode></s:Code><s:Reason><s:Text>Bad hostname</s:Text></s:Reason>"
         "</s:Fault>"
     )
-    assert not parsers.fault_is_auth(_ENVELOPE.format(body=fault))
+    assert not parsers.fault_is_auth(ENVELOPE.format(body=fault))
     client = OnvifClient(
-        endpoint=OnvifEndpoint(device_xaddr=_DEVICE, services={"device": _DEVICE}),
-        transport=httpx.MockTransport(
-            lambda _r: httpx.Response(400, text=_ENVELOPE.format(body=fault))
+        endpoint=OnvifEndpoint(device_xaddr=DEVICE, services={"device": DEVICE}),
+        transport=httpx2.MockTransport(
+            lambda _r: httpx2.Response(400, text=ENVELOPE.format(body=fault))
         ),
     )
     with client, pytest.raises(OnvifFaultError):
@@ -206,7 +85,7 @@ def test_clock_resync_reads_the_camera_time_without_credentials() -> None:
     """The clock read must not carry the very WS-Security stamp the device is refusing."""
     camera = FakeCamera(ahead_s=60)
     resyncs: list[float] = []
-    with _client(camera, on_clock_resync=resyncs.append) as client:
+    with _client(camera, clock_offset_s=0.0, on_clock_resync=resyncs.append) as client:
         assert client.get_device_information()["Manufacturer"] == "CP PLUS"
         assert client.clock_offset_s == pytest.approx(60, abs=2)
     assert camera.operations() == [
@@ -221,7 +100,7 @@ def test_clock_resync_reads_the_camera_time_without_credentials() -> None:
 async def test_async_clock_resync_reads_the_camera_time_without_credentials() -> None:
     camera = FakeCamera(ahead_s=-3600)
     resyncs: list[float] = []
-    async with _async_client(camera, on_clock_resync=resyncs.append) as client:
+    async with _async_client(camera, clock_offset_s=0.0, on_clock_resync=resyncs.append) as client:
         assert (await client.get_device_information())["Manufacturer"] == "CP PLUS"
         assert client.clock_offset_s == pytest.approx(-3600, abs=2)
     assert camera.operations() == [
@@ -251,7 +130,7 @@ def test_rejected_credentials_cost_one_clock_read_and_no_second_login() -> None:
     camera = FakeCamera(password="different")
     with _client(camera) as client, pytest.raises(OnvifAuthError):
         client.get_device_information()
-    assert camera.operations() == ["GetDeviceInformation", "GetSystemDateAndTime"]
+    assert camera.operations() == ["GetSystemDateAndTime", "GetDeviceInformation"]
 
 
 def test_the_clock_is_read_at_most_once_a_minute_on_repeated_refusals() -> None:
@@ -299,20 +178,20 @@ def test_plaintext_fallback_sticks_once_the_device_accepts_it() -> None:
     """Re-trying the digest first on every call hands the device a failed login each time."""
     sent: list[str] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         body = request.content.decode()
         sent.append(body)
         if "#PasswordText" in body or "GetSystemDateAndTime" in body:
-            return httpx.Response(
+            return httpx2.Response(
                 200, text="<GetHostnameResponse><Name>cam</Name></GetHostnameResponse>"
             )
-        return httpx.Response(400, text=_ENVELOPE.format(body=_NOT_AUTHORIZED))
+        return httpx2.Response(400, text=ENVELOPE.format(body=NOT_AUTHORIZED))
 
     client = OnvifClient(
-        endpoint=OnvifEndpoint(device_xaddr=_DEVICE, services={"device": _DEVICE}),
+        endpoint=OnvifEndpoint(device_xaddr=DEVICE, services={"device": DEVICE}),
         credentials=OnvifCredentials("admin", "pw"),
         password_text_fallback=True,
-        transport=httpx.MockTransport(handler),
+        transport=httpx2.MockTransport(handler),
     )
     with client:
         assert client.get_hostname() == "cam"
@@ -326,19 +205,19 @@ def test_subscription_requests_recover_from_clock_skew_too() -> None:
     camera = FakeCamera(ahead_s=90)
     pulled: list[str] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         if request.url.path.endswith("/subscription"):
             body = request.content.decode()
             if not camera._ws_security_ok(body, datetime.now(timezone.utc) + timedelta(seconds=90)):
-                return FakeCamera._soap(_NOT_AUTHORIZED, status=400)
+                return FakeCamera.soap(NOT_AUTHORIZED, status=400)
             pulled.append(body)
-            return httpx.Response(200, text="<PullMessagesResponse/>")
+            return httpx2.Response(200, text="<PullMessagesResponse/>")
         return camera.handler(request)
 
     client = OnvifClient(
-        endpoint=OnvifEndpoint(device_xaddr=_DEVICE, services={"device": _DEVICE}),
-        credentials=OnvifCredentials("admin", _PASSWORD),
-        transport=httpx.MockTransport(handler),
+        endpoint=OnvifEndpoint(device_xaddr=DEVICE, services={"device": DEVICE}),
+        credentials=OnvifCredentials("admin", PASSWORD),
+        transport=httpx2.MockTransport(handler),
     )
     with client:
         client.events_pull_messages(subscription_url="http://cam/subscription")

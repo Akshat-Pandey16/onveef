@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -79,13 +80,14 @@ class DeviceOperations(SyncTransport):
         )
         return parsers.parse_users(xml)
 
-    def system_reboot(self) -> None:
-        """Send the ONVIF ``SystemReboot`` request to the Device service."""
-        self.call(
+    def system_reboot(self) -> str:
+        """Reboot the device; return the message it acknowledges with (``""`` if none)."""
+        xml = self.call(
             service="device",
             operation="SystemReboot",
             body_inner=envelopes.device_system_reboot(),
         )
+        return parsers.parse_text_element(xml, "Message")
 
     def system_factory_default(self, *, hard: bool = False) -> None:
         """Send the ONVIF ``SetSystemFactoryDefault`` request to the Device service."""
@@ -164,9 +166,12 @@ class DeviceOperations(SyncTransport):
         ipv4_address: str = "",
         prefix_length: int = 24,
         mtu: int | None = None,
-    ) -> None:
-        """Send the ONVIF ``SetNetworkInterfaces`` request to the Device service."""
-        self.call(
+    ) -> bool:
+        """Configure a network interface; return whether the device needs a reboot to apply it.
+
+        The device may become unreachable at its old address as soon as it has answered.
+        """
+        xml = self.call(
             service="device",
             operation="SetNetworkInterfaces",
             body_inner=envelopes.device_set_network_interface(
@@ -178,6 +183,7 @@ class DeviceOperations(SyncTransport):
                 mtu=mtu,
             ),
         )
+        return parsers.parse_text_element(xml, "RebootNeeded").lower() in ("true", "1")
 
     def get_network_protocols(self) -> list[dict[str, Any]]:
         """Return the ONVIF ``GetNetworkProtocols`` result from the Device service, parsed by ``parsers.parse_network_protocols`` into ``list[dict[str, Any]]``."""
@@ -271,6 +277,7 @@ class DeviceOperations(SyncTransport):
         from_dhcp: bool,
         ipv4_servers: list[str],
         search_domains: list[str],
+        ipv6_servers: Sequence[str] = (),
     ) -> None:
         """Send the ONVIF ``SetDNS`` request to the Device service."""
         self.call(
@@ -280,6 +287,7 @@ class DeviceOperations(SyncTransport):
                 from_dhcp=from_dhcp,
                 ipv4_servers=ipv4_servers,
                 search_domains=search_domains,
+                ipv6_servers=ipv6_servers,
             ),
         )
 
@@ -292,12 +300,16 @@ class DeviceOperations(SyncTransport):
         )
         return parsers.parse_ntp(xml)
 
-    def set_ntp(self, *, from_dhcp: bool, ipv4_servers: list[str]) -> None:
+    def set_ntp(
+        self, *, from_dhcp: bool, ipv4_servers: list[str], dns_names: Sequence[str] = ()
+    ) -> None:
         """Send the ONVIF ``SetNTP`` request to the Device service."""
         self.call(
             service="device",
             operation="SetNTP",
-            body_inner=envelopes.device_set_ntp(from_dhcp=from_dhcp, ipv4_servers=ipv4_servers),
+            body_inner=envelopes.device_set_ntp(
+                from_dhcp=from_dhcp, ipv4_servers=ipv4_servers, dns_names=dns_names
+            ),
         )
 
     def get_digital_inputs(self) -> list[dict[str, Any]]:
@@ -499,3 +511,46 @@ class DeviceOperations(SyncTransport):
             body_inner=envelopes.device_start_system_restore(),
         )
         return parsers.parse_upload_target(xml)
+
+    def get_capabilities_tree(self) -> dict[str, Any]:
+        """Return the whole ``GetCapabilities`` answer as a nested dict (IO counts, flags, XAddrs)."""
+        xml = self.call(
+            service="device",
+            operation="GetCapabilities",
+            body_inner=envelopes.device_get_capabilities(),
+        )
+        return parsers.parse_named_element(xml, "Capabilities")
+
+    def get_discovery_mode(self) -> str:
+        """Return whether the device answers WS-Discovery: ``Discoverable`` or ``NonDiscoverable``."""
+        xml = self.call(
+            service="device",
+            operation="GetDiscoveryMode",
+            body_inner=envelopes.device_get_discovery_mode(),
+        )
+        return parsers.parse_text_element(xml, "DiscoveryMode")
+
+    def set_discovery_mode(self, *, mode: str) -> None:
+        """Turn WS-Discovery on the device on (``Discoverable``) or off (``NonDiscoverable``)."""
+        self.call(
+            service="device",
+            operation="SetDiscoveryMode",
+            body_inner=envelopes.device_set_discovery_mode(mode=mode),
+        )
+
+    def set_zero_configuration(self, *, token: str, enabled: bool) -> None:
+        """Turn the link-local address of the network interface ``token`` on or off."""
+        self.call(
+            service="device",
+            operation="SetZeroConfiguration",
+            body_inner=envelopes.device_set_zero_configuration(token=token, enabled=enabled),
+        )
+
+    def get_digital_input_configuration_options(self, *, token: str = "") -> dict[str, Any]:
+        """Return the idle states digital inputs accept, as a nested dict (DeviceIO service)."""
+        xml = self.call(
+            service="deviceio",
+            operation="GetDigitalInputConfigurationOptions",
+            body_inner=envelopes.device_get_digital_input_configuration_options(token=token),
+        )
+        return parsers.parse_named_element(xml, "DigitalInputOptions")

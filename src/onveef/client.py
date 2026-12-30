@@ -97,13 +97,20 @@ class OnvifClient(
         ws_timestamp: Add a ``<wsu:Timestamp>`` to the security header (some strict devices).
         http_auth: HTTP transport auth to try when a device answers ``401`` with a
             ``WWW-Authenticate`` challenge — ``"auto"`` (Digest then Basic), ``"digest"``,
-            ``"basic"``, or ``"none"``.
+            ``"basic"``, or ``"none"``. It replaces the WS-Security header.
         retries: Automatic retries for transient failures on idempotent (read) operations.
         max_response_bytes: Hard cap on a single SOAP response body.
         user_agent: HTTP ``User-Agent`` header.
-        transport: Custom :class:`httpx.BaseTransport` — e.g. ``httpx.MockTransport`` in
+        transport: Custom :class:`httpx2.BaseTransport` — e.g. ``httpx2.MockTransport`` in
             tests, or a transport with bespoke connection limits.
-        proxy: Proxy URL passed through to ``httpx``.
-        http_client: Bring your own :class:`httpx.Client` (connection pooling shared with
+        proxy: Proxy URL passed through to ``httpx2``.
+        http_client: Bring your own :class:`httpx2.Client` (connection pooling shared with
             the rest of your application). You own its lifetime — ``close()`` leaves it open.
+        clock_offset_s: Seconds the device's clock is ahead of this host's, as an earlier
+            client measured it. ``None`` reads the device's clock before the first login.
+        on_clock_resync: Called with the offset each time this client measures it.
+        auth_refusal_cooldown_s: How long a login the device refused is held back instead of
+            repeated, because cameras lock an account after a few. ``0`` turns this off.
+        ws_security_with_http_auth: Send the WS-Security header together with HTTP auth, for
+            the rare device that insists on both logins at once.
     """

@@ -131,7 +131,12 @@ async def test_async_search_results_may_be_held_for_their_whole_wait_time() -> N
     seen: list[float | None] = []
 
     async def fake_post_soap(
-        *, url: str, envelope: str, content_type: str, read_timeout_s: float | None = None
+        *,
+        url: str,
+        envelope: str,
+        content_type: str,
+        read_timeout_s: float | None = None,
+        bare: str | None = None,
     ) -> tuple[int, str]:
         seen.append(read_timeout_s)
         return 200, "<GetEventSearchResultsResponse/>"

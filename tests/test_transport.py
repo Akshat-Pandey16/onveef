@@ -1,4 +1,4 @@
-"""End-to-end transport tests driven through ``httpx.MockTransport``.
+"""End-to-end transport tests driven through ``httpx2.MockTransport``.
 
 These exercise the real request path — streaming, size caps, content-type negotiation,
 status classification, HTTP auth challenges, retries and the circuit breaker — rather than
@@ -12,7 +12,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 
 from conftest import DEVICE_XADDR, make_async_client, make_client
@@ -39,16 +39,16 @@ def _fault(reason: str, subcode: str = "") -> str:
     )
 
 
-def _client(handler: Callable[[httpx.Request], httpx.Response], **kwargs: Any) -> OnvifClient:
-    return make_client(transport=httpx.MockTransport(handler), **kwargs)
+def _client(handler: Callable[[httpx2.Request], httpx2.Response], **kwargs: Any) -> OnvifClient:
+    return make_client(transport=httpx2.MockTransport(handler), **kwargs)
 
 
 def test_happy_path_through_the_real_request_pipeline() -> None:
-    seen: list[httpx.Request] = []
+    seen: list[httpx2.Request] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         seen.append(request)
-        return httpx.Response(200, text=_HOSTNAME)
+        return httpx2.Response(200, text=_HOSTNAME)
 
     with _client(handler) as client:
         assert client.get_hostname() == "cam"
@@ -60,11 +60,11 @@ def test_content_type_negotiation_falls_back_to_text_xml() -> None:
     """Some firmware rejects application/soap+xml with a bare 415."""
     types: list[str] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         types.append(request.headers["content-type"])
         if "soap+xml" in request.headers["content-type"]:
-            return httpx.Response(415, text="unsupported")
-        return httpx.Response(200, text=_HOSTNAME)
+            return httpx2.Response(415, text="unsupported")
+        return httpx2.Response(200, text=_HOSTNAME)
 
     with _client(handler) as client:
         assert client.get_hostname() == "cam"
@@ -77,14 +77,14 @@ def test_content_type_negotiation_falls_back_to_text_xml() -> None:
 def test_http_digest_challenge_is_answered() -> None:
     attempts: list[str | None] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         auth = request.headers.get("authorization")
         attempts.append(auth)
         if auth is None:
-            return httpx.Response(
+            return httpx2.Response(
                 401, headers={"WWW-Authenticate": 'Digest realm="cam", nonce="abc"'}
             )
-        return httpx.Response(200, text=_HOSTNAME)
+        return httpx2.Response(200, text=_HOSTNAME)
 
     with _client(handler, credentials=OnvifCredentials("admin", "pw")) as client:
         assert client.get_hostname() == "cam"
@@ -94,20 +94,20 @@ def test_http_digest_challenge_is_answered() -> None:
 
 
 def test_http_basic_challenge_is_answered() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         auth = request.headers.get("authorization")
         if auth is None:
-            return httpx.Response(401, headers={"WWW-Authenticate": 'Basic realm="cam"'})
+            return httpx2.Response(401, headers={"WWW-Authenticate": 'Basic realm="cam"'})
         assert auth.startswith("Basic ")
-        return httpx.Response(200, text=_HOSTNAME)
+        return httpx2.Response(200, text=_HOSTNAME)
 
     with _client(handler, credentials=OnvifCredentials("admin", "pw")) as client:
         assert client.get_hostname() == "cam"
 
 
 def test_http_auth_can_be_disabled() -> None:
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(401, headers={"WWW-Authenticate": 'Digest realm="cam"'})
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(401, headers={"WWW-Authenticate": 'Digest realm="cam"'})
 
     with (
         _client(handler, credentials=OnvifCredentials("a", "b"), http_auth="none") as client,
@@ -117,8 +117,8 @@ def test_http_auth_can_be_disabled() -> None:
 
 
 def test_redirects_are_reported_not_followed() -> None:
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(302, headers={"Location": "https://cam/onvif/device_service"})
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(302, headers={"Location": "https://cam/onvif/device_service"})
 
     with _client(handler) as client, pytest.raises(OnvifTransportError, match="redirected"):
         client.get_hostname()
@@ -127,9 +127,9 @@ def test_redirects_are_reported_not_followed() -> None:
 def test_service_unavailable_is_retried_then_raised() -> None:
     calls: list[int] = []
 
-    def handler(_request: httpx.Request) -> httpx.Response:
+    def handler(_request: httpx2.Request) -> httpx2.Response:
         calls.append(1)
-        return httpx.Response(503)
+        return httpx2.Response(503)
 
     with _client(handler, retries=2) as client:
         client._backoff = lambda attempt: 0.0  # type: ignore[method-assign]
@@ -141,11 +141,11 @@ def test_service_unavailable_is_retried_then_raised() -> None:
 def test_a_transient_failure_then_success() -> None:
     calls: list[int] = []
 
-    def handler(_request: httpx.Request) -> httpx.Response:
+    def handler(_request: httpx2.Request) -> httpx2.Response:
         calls.append(1)
         if len(calls) == 1:
-            return httpx.Response(500, text="boom")
-        return httpx.Response(200, text=_HOSTNAME)
+            return httpx2.Response(500, text="boom")
+        return httpx2.Response(200, text=_HOSTNAME)
 
     with _client(handler, retries=2) as client:
         client._backoff = lambda attempt: 0.0  # type: ignore[method-assign]
@@ -155,9 +155,9 @@ def test_a_transient_failure_then_success() -> None:
 def test_write_operations_are_not_retried() -> None:
     calls: list[int] = []
 
-    def handler(_request: httpx.Request) -> httpx.Response:
+    def handler(_request: httpx2.Request) -> httpx2.Response:
         calls.append(1)
-        return httpx.Response(503)
+        return httpx2.Response(503)
 
     with _client(handler, retries=3) as client, pytest.raises(OnvifServiceUnavailableError):
         client.set_hostname(name="cam2")
@@ -166,7 +166,7 @@ def test_write_operations_are_not_retried() -> None:
 
 def test_soap_fault_is_classified_as_a_fault() -> None:
     with (
-        _client(lambda _r: httpx.Response(200, text=_fault("Bad argument"))) as client,
+        _client(lambda _r: httpx2.Response(200, text=_fault("Bad argument"))) as client,
         pytest.raises(OnvifFaultError, match="Bad argument"),
     ):
         client.get_hostname()
@@ -174,7 +174,7 @@ def test_soap_fault_is_classified_as_a_fault() -> None:
 
 def test_not_authorized_fault_is_an_auth_error() -> None:
     with (
-        _client(lambda _r: httpx.Response(200, text=_fault("NotAuthorized"))) as client,
+        _client(lambda _r: httpx2.Response(200, text=_fault("NotAuthorized"))) as client,
         pytest.raises(OnvifAuthError),
     ):
         client.get_hostname()
@@ -183,7 +183,7 @@ def test_not_authorized_fault_is_an_auth_error() -> None:
 def test_unsupported_fault_maps_to_operation_not_supported() -> None:
     body = _fault("Optional Action Not Implemented", "ter:ActionNotSupported")
     with (
-        _client(lambda _r: httpx.Response(200, text=body)) as client,
+        _client(lambda _r: httpx2.Response(200, text=body)) as client,
         pytest.raises(OnvifOperationNotSupportedError),
     ):
         client.get_hostname()
@@ -191,7 +191,7 @@ def test_unsupported_fault_maps_to_operation_not_supported() -> None:
 
 def test_a_fault_carried_on_a_500_is_still_a_fault() -> None:
     with (
-        _client(lambda _r: httpx.Response(500, text=_fault("Internal"))) as client,
+        _client(lambda _r: httpx2.Response(500, text=_fault("Internal"))) as client,
         pytest.raises(OnvifFaultError),
     ):
         client.get_hostname()
@@ -200,26 +200,26 @@ def test_a_fault_carried_on_a_500_is_still_a_fault() -> None:
 def test_oversized_responses_are_capped() -> None:
     big = "<GetHostnameResponse>" + ("x" * 5000) + "</GetHostnameResponse>"
     with (
-        _client(lambda _r: httpx.Response(200, text=big), max_response_bytes=1024) as client,
+        _client(lambda _r: httpx2.Response(200, text=big), max_response_bytes=1024) as client,
         pytest.raises(OnvifTransportError, match="cap"),
     ):
         client.get_hostname()
 
 
 def test_connect_errors_become_transport_errors() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("no route to host", request=request)
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("no route to host", request=request)
 
     with (
         _client(handler, retries=0) as client,
-        pytest.raises(OnvifTransportError, match="transport error"),
+        pytest.raises(OnvifTransportError, match="could not connect"),
     ):
         client.get_hostname()
 
 
 def test_timeouts_become_timeout_errors() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ReadTimeout("too slow", request=request)
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ReadTimeout("too slow", request=request)
 
     with _client(handler, retries=0) as client, pytest.raises(OnvifTimeoutError):
         client.get_hostname()
@@ -229,9 +229,9 @@ def test_timeouts_become_timeout_errors() -> None:
 def test_the_circuit_breaker_opens_and_short_circuits() -> None:
     calls: list[int] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         calls.append(1)
-        raise httpx.ConnectError("down", request=request)
+        raise httpx2.ConnectError("down", request=request)
 
     with _client(handler, retries=0, breaker_key="cam-1", breaker_threshold=2) as client:
         for _ in range(2):
@@ -246,8 +246,8 @@ def test_the_circuit_breaker_opens_and_short_circuits() -> None:
 def test_a_non_utf8_response_still_decodes() -> None:
     body = "<GetHostnameResponse><Name>café</Name></GetHostnameResponse>".encode("latin-1")
 
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
             200, content=body, headers={"Content-Type": "text/xml; charset=iso-8859-1"}
         )
 
@@ -267,16 +267,16 @@ def test_service_discovery_rewrites_xaddrs_end_to_end() -> None:
     )
     urls: list[str] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         urls.append(str(request.url))
         if b"GetServices" in request.content:
-            return httpx.Response(200, text=services)
-        return httpx.Response(200, text="<GetPresetsResponse/>")
+            return httpx2.Response(200, text=services)
+        return httpx2.Response(200, text="<GetPresetsResponse/>")
 
     client = make_client(
         {},
         device_xaddr=DEVICE_XADDR,
-        transport=httpx.MockTransport(handler),
+        transport=httpx2.MockTransport(handler),
         auto_discover=True,
     )
     with client:
@@ -289,15 +289,15 @@ _PULLED = "<PullMessagesResponse/>"
 
 def _camera_with_clock_off_by(
     skew_s: float,
-) -> tuple[Callable[[httpx.Request], httpx.Response], list[datetime]]:
+) -> tuple[Callable[[httpx2.Request], httpx2.Response], list[datetime]]:
     """A camera whose clock is ``skew_s`` off ours and refuses logins stamped on any other clock."""
     accepted: list[datetime] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         device_now = datetime.now(timezone.utc) + timedelta(seconds=skew_s)
         body = request.content.decode()
         if "GetSystemDateAndTime" in body:
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 text=(
                     "<GetSystemDateAndTimeResponse><SystemDateAndTime><UTCDateTime>"
@@ -314,9 +314,9 @@ def _camera_with_clock_off_by(
             tzinfo=timezone.utc
         )
         if abs((created - device_now).total_seconds()) > 5:
-            return httpx.Response(400, text=_fault("Sender not Authorized", "ter:NotAuthorized"))
+            return httpx2.Response(400, text=_fault("Sender not Authorized", "ter:NotAuthorized"))
         accepted.append(created)
-        return httpx.Response(200, text=_HOSTNAME)
+        return httpx2.Response(200, text=_HOSTNAME)
 
     return handler, accepted
 
@@ -335,9 +335,11 @@ def test_a_long_poll_widens_only_the_read_timeout() -> None:
     """PullMessages is held open by the camera, so that one request gets a longer read timeout."""
     timeouts: list[dict[str, float]] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         timeouts.append(request.extensions["timeout"])
-        return httpx.Response(200, text=_HOSTNAME if b"GetHostname" in request.content else _PULLED)
+        return httpx2.Response(
+            200, text=_HOSTNAME if b"GetHostname" in request.content else _PULLED
+        )
 
     with _client(handler, connect_timeout_s=2.0) as client:
         client.events_pull_messages(subscription_url="http://cam/onvif/pullpoint", timeout="PT10S")
@@ -349,19 +351,19 @@ def test_a_long_poll_widens_only_the_read_timeout() -> None:
 
 
 async def test_async_transport_round_trip() -> None:
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, text=_HOSTNAME)
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, text=_HOSTNAME)
 
-    client = make_async_client(transport=httpx.MockTransport(handler))
+    client = make_async_client(transport=httpx2.MockTransport(handler))
     async with client:
         assert await client.get_hostname() == "cam"
 
 
 async def test_async_fault_classification() -> None:
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, text=_fault("NotAuthorized"))
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, text=_fault("NotAuthorized"))
 
-    client = make_async_client(transport=httpx.MockTransport(handler))
+    client = make_async_client(transport=httpx2.MockTransport(handler))
     async with client:
         with pytest.raises(OnvifAuthError):
             await client.get_hostname()
@@ -370,13 +372,13 @@ async def test_async_fault_classification() -> None:
 async def test_async_retry_then_success() -> None:
     calls: list[int] = []
 
-    def handler(_request: httpx.Request) -> httpx.Response:
+    def handler(_request: httpx2.Request) -> httpx2.Response:
         calls.append(1)
         if len(calls) == 1:
-            return httpx.Response(503)
-        return httpx.Response(200, text=_HOSTNAME)
+            return httpx2.Response(503)
+        return httpx2.Response(200, text=_HOSTNAME)
 
-    client = make_async_client(transport=httpx.MockTransport(handler), retries=2)
+    client = make_async_client(transport=httpx2.MockTransport(handler), retries=2)
     client._backoff = lambda attempt: 0.0  # type: ignore[method-assign]
     async with client:
         assert await client.get_hostname() == "cam"
@@ -385,7 +387,7 @@ async def test_async_retry_then_success() -> None:
 async def test_async_oversized_response_is_capped() -> None:
     big = "<GetHostnameResponse>" + ("x" * 5000) + "</GetHostnameResponse>"
     client = make_async_client(
-        transport=httpx.MockTransport(lambda _r: httpx.Response(200, text=big)),
+        transport=httpx2.MockTransport(lambda _r: httpx2.Response(200, text=big)),
         max_response_bytes=1024,
     )
     async with client:
@@ -396,7 +398,7 @@ async def test_async_oversized_response_is_capped() -> None:
 async def test_async_login_refused_for_clock_skew_is_retried_on_the_device_clock() -> None:
     handler, accepted = _camera_with_clock_off_by(7200.0)
     client = make_async_client(
-        transport=httpx.MockTransport(handler), credentials=OnvifCredentials("admin", "secret")
+        transport=httpx2.MockTransport(handler), credentials=OnvifCredentials("admin", "secret")
     )
     async with client:
         assert await client.get_hostname() == "cam"
@@ -407,11 +409,11 @@ async def test_async_login_refused_for_clock_skew_is_retried_on_the_device_clock
 async def test_async_long_poll_widens_only_the_read_timeout() -> None:
     timeouts: list[dict[str, float]] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         timeouts.append(request.extensions["timeout"])
-        return httpx.Response(200, text=_PULLED)
+        return httpx2.Response(200, text=_PULLED)
 
-    client = make_async_client(transport=httpx.MockTransport(handler), connect_timeout_s=2.0)
+    client = make_async_client(transport=httpx2.MockTransport(handler), connect_timeout_s=2.0)
     async with client:
         await client.events_pull_messages(
             subscription_url="http://cam/onvif/pullpoint", timeout="PT10S"

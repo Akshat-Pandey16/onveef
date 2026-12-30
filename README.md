@@ -20,7 +20,8 @@ the ONVIF WSDL and XSD files at runtime. onveef does not use zeep or WSDL files:
   dicts and lists. Both are plain functions over strings with no network I/O, so the tests
   run them on XML alone, without a device.
 - Responses are parsed with `defusedxml`, and values placed into requests are XML-escaped.
-- The only runtime dependencies are `httpx` and `defusedxml`.
+- The only runtime dependencies are [`httpx2`](https://github.com/pydantic/httpx2), the
+  maintained continuation of `httpx`, and `defusedxml`.
 
 ## Install
 
@@ -167,6 +168,22 @@ metadata, the event filter when you do not pass them. `set_video_source_rotation
 crop. `change_password(new_password=...)` keeps the user level, and for the client's own
 account it switches the client to the new password.
 
+To change something the typed methods do not cover, work on the whole setting. The `*_tree`
+methods return it as nested dicts with every element the device sent (attributes as `@name`),
+and write it back complete:
+
+```python
+category = "VideoEncoderConfiguration"  # or VideoSourceConfiguration, MetadataConfiguration, ...
+encoder = cam.get_configurations_tree(category=category)[0]
+encoder["RateControl"]["BitrateLimit"] = 2048
+cam.set_configuration_tree(category=category, configuration=encoder)
+cam.get_configuration_options_tree(category=category, configuration_token=encoder["@token"])
+```
+
+There are trees for profiles, any media configuration and its options, overlays, imaging, PTZ
+configurations and device capabilities. Elements are written back in the ONVIF schema
+namespace, so a vendor's own element under a namespace of its own may be refused.
+
 ## PTZ
 
 ```python
@@ -225,15 +242,30 @@ cam.events_unsubscribe(subscription_url=sub["subscription_url"])
 
 ## Authentication and options
 
-Requests are signed with a WS-Security `UsernameToken` (PasswordDigest). When the device
-refuses a login (HTTP 401, or a fault such as `ter:NotAuthorized`,
-`wsse:FailedAuthentication` or `wsse:InvalidSecurity`), the client reads the device clock
-with an unauthenticated `GetSystemDateAndTime`. If the offset changed, it signs the request
-on the device's clock and retries once. Wrong credentials leave the offset unchanged, so they
-do not cause a retry. A long-lived client re-measures the clock at most once a minute.
+Requests are signed with a WS-Security `UsernameToken` (PasswordDigest). A device that
+answers with an HTTP `401` challenge gets HTTP Digest or Basic instead.
+
+Cameras lock an account after a few refused logins, so the client spends as few as it can:
+
+- Before its first login it asks the device for its time, without a login, and signs on that
+  clock. `GetServices` and `GetCapabilities` are sent without a login too, unless the device
+  insists on one.
+- A refused login is not sent again for five minutes. Calls in that time raise
+  `OnvifAuthError` with `stage == "held"` without asking the device. Set the time with
+  `auth_refusal_cooldown_s`.
+- After a refusal the client measures the clock again, at most once a minute. If the offset
+  moved, it signs the request on the new clock and retries once; wrong credentials leave the
+  offset unchanged and cause no retry.
+- Once a login has worked (`cam.login_proven`), a refusal is about the account's rights. It
+  raises `OnvifPermissionError`, a subclass of `OnvifAuthError`, and holds nothing back.
+
+Until a login has worked, missing rights look exactly like a wrong password, so a refusal on
+the very first call holds the login back in both cases. And each call you start before the
+first one has succeeded is a login of its own: make one call every account may make, such as
+`get_profiles()`, and only then run several at once.
 
 Save `cam.clock_offset_s` (or receive it through `on_clock_resync`) and pass it to the next
-client for the same device, so that client signs on the right clock from its first request:
+client for the same device, so that client signs on the right clock without asking:
 
 ```python
 cam = OnvifClient(host, 80, user, password, clock_offset_s=saved_offset,
@@ -244,21 +276,34 @@ cam = OnvifClient(host, 80, user, password, clock_offset_s=saved_offset,
 |---|---|---|
 | `verify_tls` | `True` | TLS verification. Also accepts `False`, a CA bundle path or an `ssl.SSLContext`; pin a self-signed certificate rather than turning verification off. |
 | `rewrite_host` | `True` | Rewrite service, subscription and media URLs to the host you connected to. |
-| `http_auth` | `"auto"` | HTTP auth for a `401` challenge: `"auto"` (Digest, then Basic), `"digest"`, `"basic"` or `"none"`. Used alongside WS-Security. After the first challenge, later requests send it up front. |
+| `http_auth` | `"auto"` | HTTP auth for a `401` challenge: `"auto"` (what the device asks for, Digest before Basic), `"digest"`, `"basic"` or `"none"`. Sent instead of the WS-Security header. After the first challenge, later requests send it up front. |
+| `ws_security_with_http_auth` | `False` | Send the WS-Security header together with HTTP auth, for the rare device that insists on both. A device that checks both then counts a wrong password twice. |
+| `auth_refusal_cooldown_s` | `300` | Seconds a login the device refused is not sent again. `0` turns this off. |
 | `password_text` | `False` | Send the WS-Security password as `PasswordText` (plain text) instead of a digest. |
 | `password_text_fallback` | `False` | After a refused digest login, retry with `PasswordText`, and keep using it if it works. Over plain HTTP this sends the password in clear text, so enable it per device. |
-| `clock_offset_s` | `0.0` | Seconds the device clock is ahead of this host, for example a value saved from an earlier client. |
-| `on_clock_resync` | `None` | Called with the new offset each time the client re-measures the device clock. |
+| `clock_offset_s` | `None` | Seconds the device clock is ahead of this host, for example a value saved from an earlier client. `None` reads the device clock before the first login; `0.0` signs on this host's clock, for a device that never answers that, or reports a wrong time but expects the right one. |
+| `on_clock_resync` | `None` | Called with the offset each time the client measures the device clock. |
 | `ws_timestamp` | `False` | Add a `wsu:Timestamp` (`Created` and `Expires`) to the security header, for strict devices. |
 | `retries` | `2` | Retries with jittered backoff after transient failures, for read operations (`Get*`, `Find*`) only. |
 | `breaker_key` | `None` | Turn on a per-client circuit breaker under this key. Tune it with `breaker_window_s` (60), `breaker_threshold` (3) and `breaker_open_s` (30). |
 | `timeout_s` | `5.0` | Timeout for connect, read, write and pool. Override with `connect_timeout_s` and `read_timeout_s`. `PullMessages` and `Get*SearchResults` extend the read timeout for that request only. |
 | `max_response_bytes` | 8 MiB | Limit on one response body, checked while it streams in. |
 | `auto_discover` | `True` | Discover the service endpoints on first use. Defaults to `False` when you pass a pre-built `endpoint=OnvifEndpoint(...)` (with `credentials=OnvifCredentials(...)`) instead of a host. |
-| `transport`, `proxy`, `http_client` | `None` | An `httpx` transport (for example `httpx.MockTransport` in tests), a proxy URL, or your own `httpx.Client`, which `close()` leaves open. |
+| `transport`, `proxy`, `http_client` | `None` | An `httpx2` transport (for example `httpx2.MockTransport` in tests), a proxy URL, or your own `httpx2.Client`, which `close()` leaves open. |
 
-Snapshots (`get_snapshot()`, `fetch_snapshot_bytes()`) use HTTP Digest with a Basic fallback
-and verify TLS by default. Logs go to the `onveef` logger; at `DEBUG` it shows retries, auth
+Every error is an `OnvifError` with a suggested HTTP `status_code`, a stable `code`, whether it
+is `retryable`, and a `stage` that says how far the request got:
+
+| `stage` | Meaning |
+|---|---|
+| `"connect"` | No connection, and the device has never answered this client: switched off, or a wrong address or port. Not retried. |
+| `"busy"` | No connection, but the device has answered before. Retried like any transient failure. |
+| `"not_onvif"` | Something answered, but not an ONVIF service: a web page, for example. |
+| `"held"` | Not sent, because the device refused this login moments ago. |
+| `""` | Everything else: the class and message say what happened. |
+
+Snapshots (`get_snapshot()`, `fetch_snapshot_bytes()`) use HTTP Digest, then Basic if the
+device offers it, and verify TLS by default. Logs go to the `onveef` logger; at `DEBUG` it shows retries, auth
 fallbacks and clock resyncs.
 
 ## ONVIF coverage
@@ -269,17 +314,17 @@ rows, the last column lists what is implemented. The
 
 | Service | Coverage | Implemented |
 |---|---|---|
-| Device management | Partial | Device information, services and capabilities, date and time, hostname, users and `change_password`, scopes, network interfaces (IPv4 and IPv6), protocols, gateway, DNS, NTP, system log, reboot, factory default, starting a firmware upgrade or system restore, geo-location. Certificates, 802.1X, storage and zero-config are read-only. |
+| Device management | Partial | Device information, services and capabilities, date and time, hostname, users and `change_password`, scopes, network interfaces (IPv4 and IPv6), protocols, gateway, DNS, NTP, link-local addressing (zero configuration), discovery mode, system log, reboot, factory default, starting a firmware upgrade or system restore, geo-location. Certificates, 802.1X and storage are read-only. |
 | Media (Profile S) | Partial | Profiles, stream and snapshot URIs, video and audio sources, encoder, source, metadata and audio output configurations with their options and setters, OSD, video source modes and rotation, multicast, encoder instance counts. |
 | Media2 (Profile T) | Partial | Profiles, adding and removing configurations, encoder options, audio decoder (backchannel) configurations, privacy masks (get and delete), sync point. |
-| PTZ | Partial | Continuous, absolute, relative and geo moves, stop, click-to-center, presets, home position, preset tours, nodes, status, configurations (read) and options, auxiliary commands. |
+| PTZ | Partial | Continuous, absolute, relative and geo moves, stop, click-to-center, presets, home position, preset tours, nodes, status, configurations and options, auxiliary commands. |
 | Imaging | Full | Settings, options, status, focus move and stop, presets. |
 | Events | Partial | Event properties, pull-point (managed and manual), push subscriptions, sync point. |
 | Analytics (Profile M) | Partial | Rules and analytics modules (create, modify, delete), supported rules and modules. |
 | Recording (Profile G) | Partial | Recordings and tracks (create, configure, delete), recording jobs (create, delete, mode, state), recording options. |
 | Replay (Profile G) | Full | Replay URI and configuration. `onveef.replay` builds the RTSP replay headers and decodes the RTP replay header extension. |
 | Search (Profile G) | Partial | Finding recordings, events, PTZ positions and metadata, search results and state, recording summary, media attributes. |
-| DeviceIO | Partial | Relay outputs and their options, digital inputs, serial ports. |
+| DeviceIO | Partial | Relay outputs and digital inputs with their options, serial ports. |
 | Access control, doors, credentials, schedules (Profile A/C) | Partial | Access points and areas, door state and commands (access, lock, unlock, double lock, block, lock down, lock open), credentials, access profiles, schedules, special-day groups. |
 | WS-Discovery | Partial | Multicast and unicast Probe, optional IPv6, plus `find_device_service()` over HTTP. |
 
@@ -289,10 +334,10 @@ The main gaps:
 
 - Receiver service (`GetReceivers`, `CreateReceiver` and the rest).
 - Device management: certificate, 802.1X and storage configuration writes, IP address
-  filters, access policy, discovery mode, dynamic DNS, remote user, password policies.
+  filters, access policy, dynamic DNS, remote user, password policies.
 - Media: single-item `Get*Configuration` calls and most `GetCompatible*Configurations` calls.
 - Media2: privacy mask create and modify, audio clips, WebRTC configuration.
-- PTZ: `SetConfiguration` and `MoveAndStartTracking`.
+- PTZ: `MoveAndStartTracking`.
 - Events and analytics: `Seek`, event brokers (MQTT), rule and module options, supported
   metadata.
 - Recording, search and DeviceIO: exports, recording job configuration, image and

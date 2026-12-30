@@ -11,6 +11,7 @@ from typing import Any
 from onveef import envelopes, parsers
 from onveef.atransport import AsyncTransport
 from onveef.exceptions import (
+    OnvifAuthError,
     OnvifError,
     OnvifFaultError,
     OnvifOperationNotSupportedError,
@@ -301,4 +302,5 @@ class AsyncPullPointSubscription:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        await self.unsubscribe()
+        if not isinstance(exc, OnvifAuthError):
+            await self.unsubscribe()

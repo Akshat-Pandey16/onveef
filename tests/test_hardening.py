@@ -26,6 +26,7 @@ def _stub_by_operation(client: OnvifClient, responses: dict[str, str]) -> list[s
         envelope: str,
         content_type: str,
         read_timeout_s: float | None = None,
+        bare: str | None = None,
     ) -> tuple[int, str]:
         captured.append(envelope)
         for marker, xml in responses.items():
@@ -79,12 +80,19 @@ def test_lazy_auto_discovery_from_host_form() -> None:
         '<GetProfilesResponse><Profiles token="P0"><Name>Main</Name></Profiles>'
         "</GetProfilesResponse>"
     )
-    sent = _stub_by_operation(client, {"GetServices": services_xml, "GetProfiles": profiles_xml})
+    sent = _stub_by_operation(
+        client,
+        {
+            "GetSystemDateAndTime": "<GetSystemDateAndTimeResponse/>",
+            "GetServices": services_xml,
+            "GetProfiles": profiles_xml,
+        },
+    )
     profiles = client.get_profiles()
     client.close()
     assert profiles[0]["token"] == "P0"
-    assert any("GetServices" in e for e in sent)
-    assert any("GetProfiles" in e for e in sent)
+    assert ["GetServices" in sent[0], "GetSystemDateAndTime" in sent[1]] == [True, True]
+    assert ["UsernameToken" in e for e in sent] == [False, False, True]
 
 
 def test_endpoint_form_missing_service_raises_without_discovery() -> None:
